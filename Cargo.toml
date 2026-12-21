@@ -1,7 +1,7 @@
 # Itadeco（スノーボード／スキー板ステッカー配置シミュレーター。Rust / egui）
 [package]
 name = "itadeco"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "スノーボード／スキー板の画像にステッカー画像を並べ、貼る前に仕上がりを確かめる Windows 用 GUI ツール"
 license = "MIT"
