@@ -1,5 +1,5 @@
 //! Itadeco（スノーボード／スキー板ステッカー配置シミュレーター）の起動処理
-//!   通常起動：Itadeco.exe [プロジェクト.itdc（旧 .bsd も可） | 板画像 [ステッカー画像...]]
+//!   通常起動：Itadeco.exe [プロジェクト.itdc | 板画像 [ステッカー画像...]]
 //!   性能計測：Itadeco.exe --bench プロジェクト.itdc 結果.txt [--size 幅x高さ]
 
 #![windows_subsystem = "windows"]

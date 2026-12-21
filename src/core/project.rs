@@ -1,6 +1,6 @@
 //! プロジェクトファイル（.itdc）の保存・読込と PNG 書き出し（FR-50〜52）
 //!
-//! 形式は旧名 BoardStickerDesigner の .bsd と同じで、先頭の見出しだけが違う（.bsd も読める。NFR-10）。読込は UTF-8（BOM 有無とも）、UTF-8 として不正なら ANSI（CP932）とみなす。
+//! 読込は UTF-8（BOM 有無とも）、UTF-8 として不正なら ANSI（CP932）とみなす。
 
 use super::image;
 use super::layer::{LayerItem, PH_STICKER, Project};
@@ -10,12 +10,8 @@ use std::path::{Path, PathBuf};
 
 /// 保存ファイルの拡張子
 pub const EXT: &str = "itdc";
-/// 旧名（BoardStickerDesigner）時代の拡張子。読込だけ受け付ける
-pub const LEGACY_EXT: &str = "bsd";
 /// 保存時に書く見出し
 const HEADER: &str = "Itadeco";
-/// 旧名（BoardStickerDesigner）時代の .bsd の見出し。読込だけ受け付ける
-const LEGACY_HEADER: &str = "BoardStickerDesigner";
 const FILE_VERSION: i32 = 1;
 /// 読込を許すファイルサイズ・ステッカー数の上限（壊れたファイル対策）
 const FILE_MAX_BYTES: u64 = 8 * 1024 * 1024;
@@ -223,7 +219,7 @@ fn resolve(dir: &Path, info: &Info) -> PathBuf {
     direct
 }
 
-/// .itdc（旧名の .bsd も）を読み込む。形式エラー時は Err（呼び出し側の現在のプロジェクトはそのまま：NFR-04）
+/// .itdc を読み込む。形式エラー時は Err（呼び出し側の現在のプロジェクトはそのまま：NFR-04）
 pub fn load(path: &Path) -> Result<Loaded, String> {
     let meta = std::fs::metadata(path).map_err(|_| "ファイルを開けません。".to_string())?;
     if meta.len() > FILE_MAX_BYTES {
@@ -259,7 +255,7 @@ pub fn load(path: &Path) -> Result<Loaded, String> {
                 continue;
             };
             let name = rest[..end].trim();
-            sec = if name.eq_ignore_ascii_case(HEADER) || name.eq_ignore_ascii_case(LEGACY_HEADER) {
+            sec = if name.eq_ignore_ascii_case(HEADER) {
                 has_header = true;
                 Sec::Header
             } else if name.eq_ignore_ascii_case("board") {
@@ -447,38 +443,31 @@ mod tests {
     }
 
     #[test]
-    fn legacy_bsd_is_saved_back_identically_except_header() {
-        // 旧名時代（C版 ProjectFile_Save）の .bsd を読み、保存し直すと見出し以外は一字一句同じになる（NFR-10）
+    fn itdc_is_saved_back_identically() {
+        // 全項目を書いた .itdc を読み、保存し直すと一字一句同じになる
         let dir = temp_dir("c_compat");
         write_png(&dir.join("board.png"), 40, 20);
         write_png(&dir.join("a.png"), 4, 4);
         let d = dir.to_string_lossy();
         let text = format!(
-            "[BoardStickerDesigner]\r\nversion=1\r\n\r\n[board]\r\npath={d}\\board.png\r\nrelPath=board.png\r\n\
+            "[Itadeco]\r\nversion=1\r\n\r\n[board]\r\npath={d}\\board.png\r\nrelPath=board.png\r\n\
              width=40\r\nheight=20\r\nangle=-12.500\r\nlengthCm=154.0\r\n\r\n[sticker]\r\npath={d}\\a.png\r\n\
              relPath=a.png\r\nwidth=4\r\nheight=4\r\nlayer=1\r\ncx=10.250\r\ncy=5.000\r\nscale=0.350000\r\n\
              angle=33.333\r\nflipH=1\r\nflipV=0\r\nvisible=0\r\nlocked=1\r\nopacity=80\r\nwhiteKey=1\r\n"
         );
-        let file = dir.join("c.bsd");
+        let file = dir.join("c.itdc");
         std::fs::write(&file, &text).unwrap();
         let l = load(&file).unwrap();
-        let expect = text.replacen("[BoardStickerDesigner]", "[Itadeco]", 1);
-        assert_eq!(to_text(&l.project, &file).unwrap(), expect);
-
-        // 新しい見出しの .itdc も同じく読めて、保存し直すと同じになる
-        let file = dir.join("c.itdc");
-        std::fs::write(&file, &expect).unwrap();
-        let l = load(&file).unwrap();
-        assert_eq!(to_text(&l.project, &file).unwrap(), expect);
+        assert_eq!(to_text(&l.project, &file).unwrap(), text);
     }
 
     #[test]
     fn load_sorts_by_layer_and_uses_placeholders() {
         let dir = temp_dir("sort");
-        let text = "\u{feff}[BoardStickerDesigner]\r\nversion=1\r\n[board]\r\npath=C:\\none\\board.jpg\r\nwidth=300\r\nheight=100\r\n\
+        let text = "\u{feff}[Itadeco]\r\nversion=1\r\n[board]\r\npath=C:\\none\\board.jpg\r\nwidth=300\r\nheight=100\r\n\
                     [sticker]\r\npath=x.png\r\nlayer=2\r\n[sticker]\r\npath=y.png\r\nlayer=1\r\nopacity=150\r\nscale=99\r\n";
-        std::fs::write(dir.join("s.bsd"), text).unwrap();
-        let l = load(&dir.join("s.bsd")).unwrap();
+        std::fs::write(dir.join("s.itdc"), text).unwrap();
+        let l = load(&dir.join("s.itdc")).unwrap();
         assert_eq!(l.missing.len(), 3);
         let p = l.project;
         let b = p.board.as_ref().unwrap();
@@ -495,7 +484,9 @@ mod tests {
         let cases = [
             ("a.itdc", "[board]\r\npath=a.png\r\n", "プロジェクトファイルではありません"),
             ("b.itdc", "[Itadeco]\r\nversion=2\r\n[board]\r\npath=a\r\n", "新しい版"),
-            ("c.bsd", "[BoardStickerDesigner]\r\nversion=1\r\n", "板画像の情報"),
+            ("c.itdc", "[Itadeco]\r\nversion=1\r\n", "板画像の情報"),
+            // 旧名時代の .bsd の見出しは受け付けない
+            ("d.itdc", "[BoardStickerDesigner]\r\nversion=1\r\n[board]\r\npath=a\r\n", "プロジェクトファイルではありません"),
         ];
         for (name, text, msg) in cases {
             std::fs::write(dir.join(name), text).unwrap();

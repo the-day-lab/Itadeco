@@ -29,7 +29,7 @@ rfd = { version = "0.15", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "webp"] }
 # 拡縮・回転・合成の並列化
 rayon = "1.12"
-# ANSI（CP932）で保存された .itdc・.bsd・ini の読み書き
+# ANSI（CP932）で保存された .itdc・ini の読み書き
 encoding_rs = "0.8"
 # Win32 API は、クレートに無い最小限だけ（警告音・作業領域の大きさ・埋め込みアイコンの読込）
 windows-sys = { version = "0.61", features = [

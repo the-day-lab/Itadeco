@@ -13,13 +13,9 @@ pub fn with_app_icon(builder: egui::ViewportBuilder) -> egui::ViewportBuilder {
 
 /// リソースのアイコンを size×size の RGBA にする
 fn load(size: i32) -> Option<egui::IconData> {
-    use windows_sys::Win32::Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, ReleaseDC,
-    };
+    use windows_sys::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, ReleaseDC};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DestroyIcon, GetIconInfo, ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW,
-    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW};
     // SAFETY: Win32 のアイコン・ビットマップ操作。取得したハンドルは最後にすべて解放する
     unsafe {
         let hinst = GetModuleHandleW(std::ptr::null());
@@ -48,8 +44,7 @@ fn load(size: i32) -> Option<egui::IconData> {
         };
         let mut px = vec![0u8; (size * size * 4) as usize];
         let dc = GetDC(std::ptr::null_mut());
-        let lines =
-            GetDIBits(dc, info.hbmColor, 0, size as u32, px.as_mut_ptr().cast(), &mut bmi, DIB_RGB_COLORS);
+        let lines = GetDIBits(dc, info.hbmColor, 0, size as u32, px.as_mut_ptr().cast(), &mut bmi, DIB_RGB_COLORS);
         ReleaseDC(std::ptr::null_mut(), dc);
         DeleteObject(info.hbmColor);
         DeleteObject(info.hbmMask);

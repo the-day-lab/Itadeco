@@ -132,7 +132,7 @@ fn shortcut_text(cmd: Cmd) -> &'static str {
 }
 
 fn is_project_file(p: &Path) -> bool {
-    p.extension().is_some_and(|e| e.eq_ignore_ascii_case(project::EXT) || e.eq_ignore_ascii_case(project::LEGACY_EXT))
+    p.extension().is_some_and(|e| e.eq_ignore_ascii_case(project::EXT))
 }
 
 pub struct App {
@@ -277,7 +277,7 @@ impl App {
         rfd::FileDialog::new()
             .set_parent(frame)
             .set_title(title)
-            .add_filter(format!("プロジェクトファイル (*.{};*.{})", project::EXT, project::LEGACY_EXT), &[project::EXT, project::LEGACY_EXT])
+            .add_filter(format!("プロジェクトファイル (*.{})", project::EXT), &[project::EXT])
             .add_filter("すべてのファイル (*.*)", &["*"])
     }
 
@@ -387,7 +387,7 @@ impl App {
         }
     }
 
-    /// ドロップ・起動引数：.itdc（旧 .bsd）ならプロジェクトとして開く。それ以外は板未設定なら先頭を板として、
+    /// ドロップ・起動引数：.itdc ならプロジェクトとして開く。それ以外は板未設定なら先頭を板として、
     /// 残り（板設定済みなら全部）をステッカーとして追加
     fn open_paths(&mut self, frame: &eframe::Frame, paths: &[PathBuf], confirm: bool) {
         let Some(first) = paths.first() else { return };
