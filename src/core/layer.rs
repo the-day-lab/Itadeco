@@ -3,6 +3,7 @@
 //! ステッカーの並び（Vec の添字 i）がそのままレイヤー番号 i+1 になるので、
 //! 連番・重複なし（FR-35）は構造上崩れない。
 
+use super::edit::{self, ImageEdit};
 use super::image;
 use super::raster::Img;
 use std::path::{Path, PathBuf};
@@ -49,8 +50,12 @@ pub fn file_name(p: &Path) -> String {
 pub struct LayerItem {
     /// 画像ファイルの絶対パス（代替画像のときも元のパスを持つ）
     pub path: PathBuf,
-    /// 画像（縮小段つき）。履歴・複製では同じ画像を共有する
+    /// 表示・書き出しに使う画像（元画像に加工を当てたもの。縮小段つき）。履歴・複製では同じ画像を共有する
     pub image: Arc<Img>,
+    /// ファイルから読んだままの元画像（加工の元。代替画像のときは代替画像）
+    pub source: Arc<Img>,
+    /// 切り抜き・透明化の設定（元画像は書き換えない）
+    pub edit: ImageEdit,
     /// 中心座標（板画像ピクセル基準）
     pub cx: f32,
     pub cy: f32,
@@ -64,8 +69,6 @@ pub struct LayerItem {
     pub locked: bool,
     /// 不透明度 0〜100（FR-19。保存・読込のみ）
     pub opacity: u8,
-    /// 白を透明扱い（FR-23。保存・読込のみ）
-    pub white_key: bool,
     /// 画像が見つからず代替画像（×印）で表示中（FR-51）
     pub missing: bool,
 }
@@ -74,7 +77,9 @@ impl LayerItem {
     pub fn new(path: PathBuf, image: Arc<Img>) -> LayerItem {
         LayerItem {
             path,
+            source: image.clone(),
             image,
+            edit: ImageEdit::default(),
             cx: 0.0,
             cy: 0.0,
             scale: 1.0,
@@ -84,7 +89,6 @@ impl LayerItem {
             visible: true,
             locked: false,
             opacity: 100,
-            white_key: false,
             missing: false,
         }
     }
@@ -112,6 +116,47 @@ impl LayerItem {
                 it
             }
         }
+    }
+
+    /// 読込用：加工の設定を当てる（位置は保存された値のまま）。代替画像のときは設定だけ持つ
+    /// （代替画像は加工後の大きさで作られているため、そのまま使う）
+    pub fn init_edit(&mut self, e: ImageEdit) {
+        self.edit = e;
+        if !self.missing {
+            self.image = edit::apply(&self.source, &e);
+        }
+    }
+
+    /// 加工を変え、残る範囲の左上が元画像の中でどれだけ動いたか（新 − 旧、元画像の px）を返す。
+    /// 中心座標は変えない（呼び出し側で見た目の位置を合わせる）
+    fn replace_edit(&mut self, e: ImageEdit) -> Option<(f32, f32, f32, f32)> {
+        if self.missing || e == self.edit {
+            return None;
+        }
+        let (sw, sh) = (self.source.w, self.source.h);
+        let (old, new) = (self.edit.rect(sw, sh), e.rect(sw, sh));
+        self.edit = e;
+        self.image = edit::apply(&self.source, &e);
+        // (左上のずれ x, y, 中心のずれ x, y)
+        let dx = new.x as f32 - old.x as f32;
+        let dy = new.y as f32 - old.y as f32;
+        Some((dx, dy, dx + (new.w as f32 - old.w as f32) / 2.0, dy + (new.h as f32 - old.h as f32) / 2.0))
+    }
+
+    /// 加工を変える。板の上で見た目の位置が動かないよう、中心座標を合わせる（ステッカー用）
+    fn set_edit_keep_place(&mut self, e: ImageEdit) {
+        let Some((_, _, mut dx, mut dy)) = self.replace_edit(e) else { return };
+        // 画像のローカル座標のずれ → 反転・拡縮・回転して板座標のずれへ
+        if self.flip_h {
+            dx = -dx;
+        }
+        if self.flip_v {
+            dy = -dy;
+        }
+        let (dx, dy) = (dx * self.scale, dy * self.scale);
+        let (s, c) = self.angle.to_radians().sin_cos();
+        self.cx += dx * c - dy * s;
+        self.cy += dx * s + dy * c;
     }
 
     /// 移動・拡縮・回転・反転・削除してよいか（表示中かつ未ロック）
@@ -168,7 +213,7 @@ impl LayerItem {
             && self.visible == o.visible
             && self.locked == o.locked
             && self.opacity == o.opacity
-            && self.white_key == o.white_key
+            && self.edit == o.edit
     }
 }
 
@@ -207,8 +252,9 @@ impl Project {
     }
 
     /// 読込用：板を復元する（画像が無ければ代替画像）
-    pub fn restore_board(&mut self, path: &Path, w: u32, h: u32, angle: f32, length_cm: f32) {
+    pub fn restore_board(&mut self, path: &Path, w: u32, h: u32, angle: f32, length_cm: f32, e: ImageEdit) {
         let mut it = LayerItem::load_or_placeholder(path, w, h, PH_BOARD);
+        it.init_edit(e);
         Self::place_as_board(&mut it);
         it.angle = norm_angle(angle);
         self.board = Some(it);
@@ -308,6 +354,24 @@ impl Project {
                 it.flip_v = !it.flip_v;
             }
         });
+    }
+
+    /// ステッカーの切り抜き・透明化を変える（板の上の見た目の位置は保つ）
+    pub fn set_sticker_edit(&mut self, idx: usize, e: ImageEdit) {
+        self.edit(idx, |it| it.set_edit_keep_place(e));
+    }
+
+    /// 板の切り抜き・透明化を変える。ステッカーは板の絵柄に対して同じ位置に残す
+    /// （板座標は板画像の左上が原点なので、切り抜きで左上が動いた分だけステッカーをずらす）
+    pub fn set_board_edit(&mut self, e: ImageEdit) {
+        let Some(b) = &mut self.board else { return };
+        let Some((dx, dy, _, _)) = b.replace_edit(e) else { return };
+        Self::place_as_board(b);
+        for it in &mut self.stickers {
+            it.cx -= dx;
+            it.cy -= dy;
+        }
+        self.modified = true;
     }
 
     pub fn set_locked(&mut self, idx: usize, locked: bool) {
@@ -512,6 +576,37 @@ pub(crate) mod tests {
         assert!((p.cm_per_px().unwrap() - 154.0 / 400.0).abs() < 1e-6);
         p.set_board_length(5000.0);
         assert_eq!(p.board_length_cm, LENGTH_MAX);
+    }
+
+    #[test]
+    fn sticker_crop_keeps_visual_place() {
+        use crate::core::edit::Crop;
+        let mut p = project_with(1);
+        p.stickers[0].angle = 90.0;
+        p.stickers[0].scale = 2.0;
+        let (cx, cy) = (p.stickers[0].cx, p.stickers[0].cy);
+        // 右半分（x 5〜10）だけ残す → 中心は画像の右へ 2.5px、拡大率 2・90°回転で板の下へ 5px
+        p.set_sticker_edit(0, ImageEdit { crop: Some(Crop { x: 5, y: 0, w: 5, h: 10 }), key: None });
+        let it = &p.stickers[0];
+        assert_eq!((it.img_w(), it.img_h()), (5, 10));
+        assert!((it.cx - cx).abs() < 1e-4 && (it.cy - (cy + 5.0)).abs() < 1e-4, "{} {}", it.cx, it.cy);
+        assert!(p.modified);
+        // 加工を外すと元の大きさ・位置に戻り、元画像を共有する
+        p.set_sticker_edit(0, ImageEdit::default());
+        let it = &p.stickers[0];
+        assert!((it.cx - cx).abs() < 1e-4 && (it.cy - cy).abs() < 1e-4);
+        assert!(Arc::ptr_eq(&it.image, &it.source));
+    }
+
+    #[test]
+    fn board_crop_shifts_stickers() {
+        use crate::core::edit::Crop;
+        let mut p = project_with(1);
+        let (cx, cy) = (p.stickers[0].cx, p.stickers[0].cy);
+        p.set_board_edit(ImageEdit { crop: Some(Crop { x: 4, y: 3, w: 100, h: 50 }), key: None });
+        let b = p.board.as_ref().unwrap();
+        assert_eq!((b.img_w(), b.img_h(), b.cx, b.cy), (100, 50, 50.0, 25.0));
+        assert_eq!((p.stickers[0].cx, p.stickers[0].cy), (cx - 4.0, cy - 3.0));
     }
 
     #[test]

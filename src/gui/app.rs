@@ -5,6 +5,7 @@
 
 use super::canvas::Canvas;
 use super::dialogs::{Dialog, Outcome};
+use super::image_edit::{self, ImageEditor};
 use super::msgbox::{self, Answer, Notices};
 use super::panel::{PANEL_W, Panel};
 use super::recovery;
@@ -36,6 +37,8 @@ enum Cmd {
     FlipH,
     FlipV,
     StickerSize,
+    EditSticker,
+    EditBoard,
     BoardRot,
     BoardLen,
     ZoomIn,
@@ -145,6 +148,8 @@ pub struct App {
     canvas: Canvas,
     panel: Panel,
     dialog: Option<Dialog>,
+    /// 画像の編集（切り抜き・透明化）
+    editor: Option<ImageEditor>,
     /// 表示中のタイトル（変化時だけ書き換える）
     title: String,
     /// 未保存の確認が済み、閉じてよい
@@ -167,6 +172,7 @@ impl App {
             canvas: Canvas::default(),
             panel: Panel::default(),
             dialog: None,
+            editor: None,
             title: APP_NAME.to_string(),
             closing: false,
             startup: Some(files),
@@ -489,6 +495,8 @@ impl App {
             Cmd::FlipH => self.canvas.flip_selected(prj, true),
             Cmd::FlipV => self.canvas.flip_selected(prj, false),
             Cmd::StickerSize => self.on_sticker_size(frame),
+            Cmd::EditSticker => self.on_edit_sticker(),
+            Cmd::EditBoard => self.open_editor(image_edit::Target::Board),
             Cmd::BoardRot => {
                 if self.require_board() {
                     self.dialog = Some(Dialog::board_rot(&self.prj));
@@ -552,6 +560,23 @@ impl App {
         self.dialog = Some(Dialog::sticker_size(&self.prj));
     }
 
+    /// 選択中のステッカーの画像を編集（切り抜き・透明化）
+    fn on_edit_sticker(&mut self) {
+        let Some(sel) = self.require_selection() else { return };
+        if !self.prj.is_editable(Some(sel)) {
+            self.notices.info("ロック中または非表示のステッカーは編集できません。");
+            return;
+        }
+        self.open_editor(image_edit::Target::Sticker(sel));
+    }
+
+    fn open_editor(&mut self, target: image_edit::Target) {
+        match ImageEditor::open(&self.prj, target) {
+            Ok(e) => self.editor = Some(e),
+            Err(msg) => self.notices.info(msg),
+        }
+    }
+
     // ---- 画面 ----
 
     fn menu_item(&self, ui: &mut egui::Ui, label: &str, cmd: Cmd, enabled: bool, out: &mut Option<Cmd>) {
@@ -597,9 +622,11 @@ impl App {
                 self.check_item(ui, "上下反転(V)", Cmd::FlipV, editable, sel.is_some_and(|s| s.flip_v), out);
                 ui.separator();
                 self.menu_item(ui, "サイズを cm で指定(Z)...", Cmd::StickerSize, editable, out);
+                self.menu_item(ui, "ステッカーの画像を編集(G)...", Cmd::EditSticker, editable && sel.is_some_and(|s| !s.missing), out);
                 ui.separator();
                 self.menu_item(ui, "板を回転(R)...", Cmd::BoardRot, true, out);
                 self.menu_item(ui, "板の実寸を設定(L)...", Cmd::BoardLen, true, out);
+                self.menu_item(ui, "板の画像を編集(I)...", Cmd::EditBoard, prj.board.as_ref().is_some_and(|b| !b.missing), out);
             });
             ui.menu_button("表示(V)", |ui| {
                 self.menu_item(ui, "拡大(I)", Cmd::ZoomIn, true, out);
@@ -635,7 +662,8 @@ impl App {
 
     fn toolbar(&self, ui: &mut egui::Ui, out: &mut Option<Cmd>) {
         let has_sel = self.prj.selected.is_some();
-        let items: [Option<(&str, Cmd, bool)>; 13] = [
+        let editable = self.prj.is_editable(self.prj.selected) && self.prj.selected_item().is_some_and(|s| !s.missing);
+        let items: [Option<(&str, Cmd, bool)>; 15] = [
             Some(("板を開く", Cmd::OpenBoard, true)),
             Some(("ステッカー追加", Cmd::AddSticker, true)),
             Some(("保存", Cmd::Save, true)),
@@ -647,6 +675,8 @@ impl App {
             Some(("↓背面", Cmd::Backward, has_sel)),
             Some(("最前面", Cmd::Front, has_sel)),
             Some(("最背面", Cmd::Back, has_sel)),
+            None,
+            Some(("画像を編集", Cmd::EditSticker, editable)),
             None,
             Some(("全体表示", Cmd::Fit, true)),
         ];
@@ -703,7 +733,7 @@ impl eframe::App for App {
         // FR-53：閉じる前に未保存の確認（キャンセルなら閉じない）
         if ctx.input(|i| i.viewport().close_requested()) && !self.closing {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            if self.dialog.is_none() && !self.notices.is_open() && self.confirm_discard(frame) {
+            if self.dialog.is_none() && self.editor.is_none() && !self.notices.is_open() && self.confirm_discard(frame) {
                 self.closing = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
@@ -711,7 +741,7 @@ impl eframe::App for App {
 
         let mut cmd = None;
         // ダイアログ・お知らせの表示中は、ほかの操作を受け付けない
-        let dialog_open = self.dialog.is_some() || self.notices.is_open();
+        let dialog_open = self.dialog.is_some() || self.editor.is_some() || self.notices.is_open();
         // メニューを開いている間のキー（Esc 等）はメニューのもの。キャンバスには渡さない
         let menu_open = ctx.any_popup_open();
         if !dialog_open && !self.panel.is_dragging() {
@@ -753,10 +783,27 @@ impl eframe::App for App {
             }
         }
 
+        if let Some(e) = &mut self.editor {
+            let active = !self.notices.is_open();
+            match e.show(&ctx, active, &mut self.prj) {
+                image_edit::Outcome::Open => {}
+                image_edit::Outcome::Closed => self.editor = None,
+                image_edit::Outcome::Applied { board_cropped } => {
+                    self.editor = None;
+                    if board_cropped {
+                        self.canvas.fit(&self.prj);
+                        if self.prj.cm_per_px().is_some() {
+                            self.notices.info("板を切り抜いたため、cm 換算は切り抜き後の画像の長辺を全長として計算します。\n必要なら「板の実寸を設定」で全長を確かめてください。");
+                        }
+                    }
+                }
+            }
+        }
+
         self.notices.show(&ctx);
 
         // 操作が一区切りついたら履歴に積む（ドラッグ中・ダイアログ表示中は積まない）
-        if !self.busy() && self.dialog.is_none() {
+        if !self.busy() && self.dialog.is_none() && self.editor.is_none() {
             self.history.commit(&self.prj);
         }
         recovery::update(&self.prj, self.path.as_deref());

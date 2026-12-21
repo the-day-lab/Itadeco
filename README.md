@@ -15,6 +15,7 @@ The user interface is in Japanese.
 - Move, scale and rotate stickers (drag the handles, use the wheel, or type values); flip, duplicate, delete
 - Change the stacking order (forward, backward, to front, to back, by number); reorder by dragging in the layer list
 - Show/hide and lock stickers
+- Crop an image and make a color transparent, e.g. the white background of a sticker photo (Edit → Edit Sticker Image / Edit Board Image). The image files themselves are never changed
 - Enter the board's length in cm to see sticker sizes in cm, or size a sticker by cm
 - Rotate the board (saved and exported) or just the view (not saved)
 - Undo/redo (up to 100 steps)

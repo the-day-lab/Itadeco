@@ -4,6 +4,7 @@ pub mod app;
 mod canvas;
 mod dialogs;
 pub mod icon;
+mod image_edit;
 pub mod msgbox;
 mod panel;
 pub mod recovery;

@@ -2,6 +2,7 @@
 //!
 //! 読込は UTF-8（BOM 有無とも）、UTF-8 として不正なら ANSI（CP932）とみなす。
 
+use super::edit::{ColorKey, Crop, ImageEdit, TOLERANCE_DEF, TOLERANCE_MAX};
 use super::image;
 use super::layer::{LayerItem, PH_STICKER, Project};
 use super::raster::{self, Filter, Placement, Target};
@@ -55,6 +56,25 @@ fn put_image_info(b: &mut String, dir: &Path, it: &LayerItem) {
         }
     }
     let _ = write!(b, "width={}\r\nheight={}\r\n", it.img_w(), it.img_h());
+    put_edit(b, &it.edit);
+}
+
+// 切り抜き・透明化の設定を書く（加工なしなら何も書かない。古い版のアプリは読み飛ばす）
+fn put_edit(b: &mut String, e: &ImageEdit) {
+    if let Some(c) = e.crop {
+        let _ = write!(b, "crop={},{},{},{}\r\n", c.x, c.y, c.w, c.h);
+    }
+    if let Some(k) = e.key {
+        let [r, g, bl] = k.rgb;
+        let _ = write!(
+            b,
+            "keyColor={r:02X}{g:02X}{bl:02X}\r\nkeySeed={},{}\r\nkeyTolerance={}\r\nkeyContiguous={}\r\n",
+            k.seed.0,
+            k.seed.1,
+            k.tolerance,
+            u8::from(k.contiguous)
+        );
+    }
 }
 
 /// .itdc の本文を作る
@@ -69,16 +89,8 @@ pub fn to_text(prj: &Project, path: &Path) -> Option<String> {
         put_image_info(&mut b, &dir, it);
         let _ = write!(b, "layer={}\r\ncx={:.3}\r\ncy={:.3}\r\nscale={:.6}\r\nangle={:.3}\r\n", i + 1, it.cx, it.cy, it.scale, it.angle);
         let n = |v: bool| u8::from(v);
-        let _ = write!(
-            b,
-            "flipH={}\r\nflipV={}\r\nvisible={}\r\nlocked={}\r\nopacity={}\r\nwhiteKey={}\r\n",
-            n(it.flip_h),
-            n(it.flip_v),
-            n(it.visible),
-            n(it.locked),
-            it.opacity,
-            n(it.white_key)
-        );
+        let _ =
+            write!(b, "flipH={}\r\nflipV={}\r\nvisible={}\r\nlocked={}\r\nopacity={}\r\n", n(it.flip_h), n(it.flip_v), n(it.visible), n(it.locked), it.opacity);
     }
     Some(b)
 }
@@ -114,7 +126,13 @@ struct Info {
     visible: bool,
     locked: bool,
     opacity: u8,
+    /// 旧形式の「白を透明扱い」（keyColor が無いときだけ白の透明化として読む）
     white_key: bool,
+    crop: Option<Crop>,
+    key_color: Option<[u8; 3]>,
+    key_seed: (u32, u32),
+    key_tolerance: u8,
+    key_contiguous: bool,
     /// ファイル内の出現順（同じ layer 値の並びを安定させる）
     order: usize,
 }
@@ -137,6 +155,11 @@ impl Info {
             locked: false,
             opacity: 100,
             white_key: false,
+            crop: None,
+            key_color: None,
+            key_seed: (0, 0),
+            key_tolerance: TOLERANCE_DEF,
+            key_contiguous: true,
             order,
         }
     }
@@ -161,6 +184,20 @@ impl Info {
             "locked" => self.locked = i(0) != 0,
             "whitekey" => self.white_key = i(0) != 0,
             "opacity" => self.opacity = i(100).clamp(0, 100) as u8,
+            "crop" => {
+                self.crop = match uints(val)[..] {
+                    [x, y, w, h] if w > 0 && h > 0 => Some(Crop { x, y, w, h }),
+                    _ => None,
+                }
+            }
+            "keycolor" => self.key_color = parse_rgb(val),
+            "keyseed" => {
+                if let [x, y] = uints(val)[..] {
+                    self.key_seed = (x, y);
+                }
+            }
+            "keytolerance" => self.key_tolerance = i(i64::from(TOLERANCE_DEF)).clamp(0, i64::from(TOLERANCE_MAX)) as u8,
+            "keycontiguous" => self.key_contiguous = i(1) != 0,
             "lengthcm" => {
                 if let Some(l) = length_cm {
                     *l = f(0.0);
@@ -169,6 +206,34 @@ impl Info {
             _ => {}
         }
     }
+}
+
+impl Info {
+    /// 読んだ値から加工の設定を組み立てる
+    fn edit(&self) -> ImageEdit {
+        let key = match (self.key_color, self.white_key) {
+            (Some(rgb), _) => Some(ColorKey { rgb, seed: self.key_seed, tolerance: self.key_tolerance, contiguous: self.key_contiguous }),
+            (None, true) => Some(ColorKey { rgb: [255, 255, 255], seed: (0, 0), tolerance: TOLERANCE_DEF, contiguous: false }),
+            (None, false) => None,
+        };
+        ImageEdit { crop: self.crop, key }
+    }
+}
+
+/// "1,2,3" のようなカンマ区切りの符号なし整数（1つでも読めなければ空）
+fn uints(s: &str) -> Vec<u32> {
+    let v: Vec<Option<u32>> = s.split(',').map(|t| t.trim().parse().ok()).collect();
+    if v.iter().all(Option::is_some) { v.into_iter().flatten().collect() } else { Vec::new() }
+}
+
+/// "RRGGBB"（16進）の色
+fn parse_rgb(s: &str) -> Option<[u8; 3]> {
+    let s = s.trim().trim_start_matches('#');
+    if s.len() != 6 || !s.is_ascii() {
+        return None;
+    }
+    let v = u32::from_str_radix(s, 16).ok()?;
+    Some([(v >> 16) as u8, (v >> 8) as u8, v as u8])
 }
 
 /// 先頭の数値部分を読む（C版の wcstod と同じく、後ろに続く文字は無視する）
@@ -298,13 +363,14 @@ pub fn load(path: &Path) -> Result<Loaded, String> {
     // ---- 3. 新しいプロジェクトを組み立てる ----
     let mut prj = Project::default();
     let mut missing = Vec::new();
-    prj.restore_board(&resolve(&dir, &board), board.w, board.h, board.angle, length_cm);
+    prj.restore_board(&resolve(&dir, &board), board.w, board.h, board.angle, length_cm, board.edit());
     let b = prj.board.as_ref().expect("restore_board で設定済み");
     if b.missing {
         missing.push(b.path.clone());
     }
     for s in &stickers {
         let mut it = LayerItem::load_or_placeholder(&resolve(&dir, s), s.w, s.h, PH_STICKER);
+        it.init_edit(s.edit());
         it.cx = s.cx;
         it.cy = s.cy;
         it.scale = s.scale;
@@ -314,7 +380,6 @@ pub fn load(path: &Path) -> Result<Loaded, String> {
         it.visible = s.visible;
         it.locked = s.locked;
         it.opacity = s.opacity;
-        it.white_key = s.white_key;
         if it.missing {
             missing.push(it.path.clone());
         }
@@ -451,14 +516,32 @@ mod tests {
         let d = dir.to_string_lossy();
         let text = format!(
             "[Itadeco]\r\nversion=1\r\n\r\n[board]\r\npath={d}\\board.png\r\nrelPath=board.png\r\n\
-             width=40\r\nheight=20\r\nangle=-12.500\r\nlengthCm=154.0\r\n\r\n[sticker]\r\npath={d}\\a.png\r\n\
-             relPath=a.png\r\nwidth=4\r\nheight=4\r\nlayer=1\r\ncx=10.250\r\ncy=5.000\r\nscale=0.350000\r\n\
-             angle=33.333\r\nflipH=1\r\nflipV=0\r\nvisible=0\r\nlocked=1\r\nopacity=80\r\nwhiteKey=1\r\n"
+             width=30\r\nheight=20\r\ncrop=5,0,30,20\r\nangle=-12.500\r\nlengthCm=154.0\r\n\r\n[sticker]\r\npath={d}\\a.png\r\n\
+             relPath=a.png\r\nwidth=4\r\nheight=4\r\nkeyColor=80FF0A\r\nkeySeed=1,2\r\nkeyTolerance=30\r\nkeyContiguous=0\r\n\
+             layer=1\r\ncx=10.250\r\ncy=5.000\r\nscale=0.350000\r\n\
+             angle=33.333\r\nflipH=1\r\nflipV=0\r\nvisible=0\r\nlocked=1\r\nopacity=80\r\n"
         );
         let file = dir.join("c.itdc");
         std::fs::write(&file, &text).unwrap();
         let l = load(&file).unwrap();
         assert_eq!(to_text(&l.project, &file).unwrap(), text);
+    }
+
+    #[test]
+    fn edits_are_applied_on_load_and_old_white_key_is_read() {
+        let dir = temp_dir("edit");
+        write_png(&dir.join("board.png"), 40, 20);
+        image::save_png(&[0xFFFF_FFFF, 0xFF80_4020, 0xFFFF_FFFF, 0xFFFF_FFFF], 2, 2, &dir.join("w.png")).unwrap();
+        let text = "[Itadeco]\r\nversion=1\r\n[board]\r\npath=board.png\r\ncrop=10,5,20,10\r\n\
+                    [sticker]\r\npath=w.png\r\nwhiteKey=1\r\n[sticker]\r\npath=w.png\r\ncrop=bad\r\nkeyColor=zz\r\n";
+        std::fs::write(dir.join("e.itdc"), text).unwrap();
+        let p = load(&dir.join("e.itdc")).unwrap().project;
+        let b = p.board.as_ref().unwrap();
+        assert_eq!((b.img_w(), b.img_h(), b.cx), (20, 10, 10.0));
+        assert_eq!(p.stickers[0].image.levels[0].px[0], 0); // 白が消えている
+        assert_eq!(p.stickers[0].image.levels[0].px[1], 0xFF80_4020);
+        assert!(p.stickers[1].edit.is_empty()); // 壊れた値は加工なし
+        assert!(!p.modified);
     }
 
     #[test]

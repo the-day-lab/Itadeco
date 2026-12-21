@@ -1,5 +1,6 @@
-//! レイヤー・履歴・.itdc・設定・画像・描画
+//! レイヤー・履歴・.itdc・設定・画像（読込・加工）・描画
 
+pub mod edit;
 pub mod history;
 pub mod image;
 pub mod layer;
