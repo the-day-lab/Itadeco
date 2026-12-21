@@ -38,7 +38,7 @@ impl Crop {
     }
 }
 
-/// 指定色の透明化
+/// 指定色の透明化（1回のクリック分。何か所でも重ねられる）
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ColorKey {
     /// 透明にする色（R, G, B）
@@ -51,16 +51,17 @@ pub struct ColorKey {
     pub contiguous: bool,
 }
 
-/// 1枚の画像に対する加工の設定（どちらも None なら加工なし）
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+/// 1枚の画像に対する加工の設定（切り抜きなし・透明化なしなら加工なし）
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct ImageEdit {
     pub crop: Option<Crop>,
-    pub key: Option<ColorKey>,
+    /// 透明にする所（クリックした順に当てる）
+    pub keys: Vec<ColorKey>,
 }
 
 impl ImageEdit {
     pub fn is_empty(&self) -> bool {
-        self.crop.is_none() && self.key.is_none()
+        self.crop.is_none() && self.keys.is_empty()
     }
 
     /// 元画像 w×h のうち、加工後に残る範囲（切り抜きなしなら全体）
@@ -74,7 +75,7 @@ impl ImageEdit {
         let up = |v: u32| v.div_ceil(1 << level).max(1);
         ImageEdit {
             crop: self.crop.map(|c| Crop { x: d(c.x), y: d(c.y), w: up(c.w), h: up(c.h) }),
-            key: self.key.map(|k| ColorKey { seed: (d(k.seed.0), d(k.seed.1)), ..k }),
+            keys: self.keys.iter().map(|k| ColorKey { seed: (d(k.seed.0), d(k.seed.1)), ..*k }).collect(),
         }
     }
 }
@@ -89,11 +90,13 @@ pub fn unpremultiply(p: u32) -> [u8; 4] {
     [un(p >> 16), un(p >> 8), un(p), a]
 }
 
-/// 消す色との差（0〜255。各チャンネルの差の最大）。透明な画素は差 0（消してよい）
+/// 消す色との差（0〜255。各チャンネルの差の最大）。
+/// 透明な画素は差 255（もう消えているので触らない。「つながった部分」もここで止まり、
+/// 透明な背景を伝って別の所まで消えることがない）
 fn distance(p: u32, rgb: [u8; 3]) -> u8 {
     let [r, g, b, a] = unpremultiply(p);
     if a == 0 {
-        return 0;
+        return 255;
     }
     [r.abs_diff(rgb[0]), g.abs_diff(rgb[1]), b.abs_diff(rgb[2])].into_iter().max().unwrap_or(0)
 }
@@ -119,7 +122,7 @@ fn fade(p: u32, f: u32) -> u32 {
     ch(24) | ch(16) | ch(8) | ch(0)
 }
 
-/// 画素列 px（w×h、乗算済み BGRA）を加工する
+/// 画素列 px（w×h、乗算済み BGRA）の、k の色を透明にする
 fn apply_key(px: &mut [u32], w: usize, h: usize, k: &ColorKey) {
     let limit = u32::from(k.tolerance.min(TOLERANCE_MAX)) * 255 / u32::from(TOLERANCE_MAX);
     // 許容範囲の外側をなめらかにする幅（許容範囲の 1/3、最低 6 段）
@@ -174,7 +177,7 @@ fn apply_key(px: &mut [u32], w: usize, h: usize, k: &ColorKey) {
 /// 画素列 px（w×h）に加工を当て、(画素, 幅, 高さ) を返す。透明化 → 切り抜きの順
 pub fn apply_px(px: &[u32], w: u32, h: u32, e: &ImageEdit) -> (Vec<u32>, u32, u32) {
     let mut out = px.to_vec();
-    if let Some(k) = &e.key {
+    for k in &e.keys {
         apply_key(&mut out, w as usize, h as usize, k);
     }
     let r = e.rect(w, h);
@@ -187,6 +190,18 @@ pub fn apply_px(px: &[u32], w: u32, h: u32, e: &ImageEdit) -> (Vec<u32>, u32, u3
         cut.extend_from_slice(&out[start..start + r.w as usize]);
     }
     (cut, r.w, r.h)
+}
+
+/// 透明化 k を当てると (x, y) の画素が半分以上透明になるか（クリックした所を消している透明化を探す）
+pub fn key_hits(px: &[u32], w: u32, h: u32, k: &ColorKey, x: u32, y: u32) -> bool {
+    if x >= w || y >= h {
+        return false;
+    }
+    let i = (y * w + x) as usize;
+    let before = px[i] >> 24;
+    let mut out = px.to_vec();
+    apply_key(&mut out, w as usize, h as usize, k);
+    before > 0 && (out[i] >> 24) * 2 < before
 }
 
 /// 元画像に加工を当てた画像を作る（加工なしなら元画像をそのまま共有する）
@@ -221,7 +236,7 @@ mod tests {
 
     #[test]
     fn key_whole_image_removes_all_matching_color() {
-        let e = ImageEdit { crop: None, key: Some(key(false)) };
+        let e = ImageEdit { crop: None, keys: vec![key(false)] };
         let (px, _, _) = apply_px(&sample(), 5, 3, &e);
         assert_eq!(px[0], 0);
         assert_eq!(px[4], 0);
@@ -230,7 +245,7 @@ mod tests {
 
     #[test]
     fn key_contiguous_stops_at_other_colors() {
-        let e = ImageEdit { crop: None, key: Some(key(true)) };
+        let e = ImageEdit { crop: None, keys: vec![key(true)] };
         let (px, _, _) = apply_px(&sample(), 5, 3, &e);
         assert_eq!(px[0], 0);
         assert_eq!(px[2 * 5 + 2], 0);
@@ -246,7 +261,7 @@ mod tests {
         let soft = (limit / 3).max(6);
         let gray = 255 - (limit + soft / 2) as u8;
         let p = 0xFF00_0000 | u32::from(gray) << 16 | u32::from(gray) << 8 | u32::from(gray);
-        let (px, _, _) = apply_px(&[p], 1, 1, &ImageEdit { crop: None, key: Some(k) });
+        let (px, _, _) = apply_px(&[p], 1, 1, &ImageEdit { crop: None, keys: vec![k] });
         let a = px[0] >> 24;
         assert!(a > 0 && a < 255, "a = {a}");
     }
@@ -254,7 +269,7 @@ mod tests {
     #[test]
     fn crop_cuts_and_clamps() {
         let px: Vec<u32> = (0..12).collect(); // 4×3
-        let e = ImageEdit { crop: Some(Crop { x: 1, y: 1, w: 9, h: 9 }), key: None };
+        let e = ImageEdit { crop: Some(Crop { x: 1, y: 1, w: 9, h: 9 }), keys: vec![] };
         let (out, w, h) = apply_px(&px, 4, 3, &e);
         assert_eq!((w, h), (3, 2));
         assert_eq!(out, [5, 6, 7, 9, 10, 11]);
@@ -269,9 +284,26 @@ mod tests {
 
     #[test]
     fn scaled_halves_coordinates() {
-        let e = ImageEdit { crop: Some(Crop { x: 10, y: 6, w: 5, h: 3 }), key: Some(ColorKey { seed: (9, 4), ..key(true) }) };
+        let e = ImageEdit { crop: Some(Crop { x: 10, y: 6, w: 5, h: 3 }), keys: vec![ColorKey { seed: (9, 4), ..key(true) }] };
         let s = e.scaled(1);
         assert_eq!(s.crop, Some(Crop { x: 5, y: 3, w: 3, h: 2 }));
-        assert_eq!(s.key.unwrap().seed, (4, 2));
+        assert_eq!(s.keys[0].seed, (4, 2));
+    }
+
+    #[test]
+    fn several_keys_and_no_leak_through_transparent() {
+        // 白｜赤｜白 の右の白を、左の白を消した後に別のクリックで消す
+        let mut e = ImageEdit { crop: None, keys: vec![key(true)] };
+        let (px, _, _) = apply_px(&sample(), 5, 3, &e);
+        assert_eq!(px[4], WHITE);
+        e.keys.push(ColorKey { seed: (4, 0), ..key(true) });
+        let (px, _, _) = apply_px(&sample(), 5, 3, &e);
+        assert_eq!((px[0], px[3], px[4]), (0, RED, 0));
+        assert!(key_hits(&sample(), 5, 3, &e.keys[1], 4, 1));
+        assert!(!key_hits(&sample(), 5, 3, &e.keys[1], 0, 1));
+        // 透明な画素を伝って広がらない：左の列が透明で、その先の白は残る
+        let mut px = vec![0u32, WHITE, RED, WHITE];
+        apply_key(&mut px, 4, 1, &ColorKey { seed: (1, 0), ..key(true) });
+        assert_eq!(px, [0, 0, RED, WHITE]);
     }
 }

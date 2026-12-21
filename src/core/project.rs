@@ -64,16 +64,10 @@ fn put_edit(b: &mut String, e: &ImageEdit) {
     if let Some(c) = e.crop {
         let _ = write!(b, "crop={},{},{},{}\r\n", c.x, c.y, c.w, c.h);
     }
-    if let Some(k) = e.key {
+    // 透明化は1か所1行：key=色(RRGGBB),起点x,起点y,許容範囲,つながった部分だけ(1/0)
+    for k in &e.keys {
         let [r, g, bl] = k.rgb;
-        let _ = write!(
-            b,
-            "keyColor={r:02X}{g:02X}{bl:02X}\r\nkeySeed={},{}\r\nkeyTolerance={}\r\nkeyContiguous={}\r\n",
-            k.seed.0,
-            k.seed.1,
-            k.tolerance,
-            u8::from(k.contiguous)
-        );
+        let _ = write!(b, "key={r:02X}{g:02X}{bl:02X},{},{},{},{}\r\n", k.seed.0, k.seed.1, k.tolerance, u8::from(k.contiguous));
     }
 }
 
@@ -126,13 +120,10 @@ struct Info {
     visible: bool,
     locked: bool,
     opacity: u8,
-    /// 旧形式の「白を透明扱い」（keyColor が無いときだけ白の透明化として読む）
+    /// 旧形式の「白を透明扱い」（key が無いときだけ白の透明化として読む）
     white_key: bool,
     crop: Option<Crop>,
-    key_color: Option<[u8; 3]>,
-    key_seed: (u32, u32),
-    key_tolerance: u8,
-    key_contiguous: bool,
+    keys: Vec<ColorKey>,
     /// ファイル内の出現順（同じ layer 値の並びを安定させる）
     order: usize,
 }
@@ -156,10 +147,7 @@ impl Info {
             opacity: 100,
             white_key: false,
             crop: None,
-            key_color: None,
-            key_seed: (0, 0),
-            key_tolerance: TOLERANCE_DEF,
-            key_contiguous: true,
+            keys: Vec::new(),
             order,
         }
     }
@@ -190,14 +178,11 @@ impl Info {
                     _ => None,
                 }
             }
-            "keycolor" => self.key_color = parse_rgb(val),
-            "keyseed" => {
-                if let [x, y] = uints(val)[..] {
-                    self.key_seed = (x, y);
+            "key" => {
+                if let Some(k) = parse_key(val) {
+                    self.keys.push(k);
                 }
             }
-            "keytolerance" => self.key_tolerance = i(i64::from(TOLERANCE_DEF)).clamp(0, i64::from(TOLERANCE_MAX)) as u8,
-            "keycontiguous" => self.key_contiguous = i(1) != 0,
             "lengthcm" => {
                 if let Some(l) = length_cm {
                     *l = f(0.0);
@@ -211,12 +196,21 @@ impl Info {
 impl Info {
     /// 読んだ値から加工の設定を組み立てる
     fn edit(&self) -> ImageEdit {
-        let key = match (self.key_color, self.white_key) {
-            (Some(rgb), _) => Some(ColorKey { rgb, seed: self.key_seed, tolerance: self.key_tolerance, contiguous: self.key_contiguous }),
-            (None, true) => Some(ColorKey { rgb: [255, 255, 255], seed: (0, 0), tolerance: TOLERANCE_DEF, contiguous: false }),
-            (None, false) => None,
-        };
-        ImageEdit { crop: self.crop, key }
+        let mut keys = self.keys.clone();
+        if keys.is_empty() && self.white_key {
+            keys.push(ColorKey { rgb: [255, 255, 255], seed: (0, 0), tolerance: TOLERANCE_DEF, contiguous: false });
+        }
+        ImageEdit { crop: self.crop, keys }
+    }
+}
+
+/// "RRGGBB,x,y,許容範囲,つながり" の1か所分（読めなければ None）
+fn parse_key(s: &str) -> Option<ColorKey> {
+    let (color, rest) = s.split_once(',')?;
+    let rgb = parse_rgb(color)?;
+    match uints(rest)[..] {
+        [x, y, tol, c] => Some(ColorKey { rgb, seed: (x, y), tolerance: tol.min(u32::from(TOLERANCE_MAX)) as u8, contiguous: c != 0 }),
+        _ => None,
     }
 }
 
@@ -517,7 +511,7 @@ mod tests {
         let text = format!(
             "[Itadeco]\r\nversion=1\r\n\r\n[board]\r\npath={d}\\board.png\r\nrelPath=board.png\r\n\
              width=30\r\nheight=20\r\ncrop=5,0,30,20\r\nangle=-12.500\r\nlengthCm=154.0\r\n\r\n[sticker]\r\npath={d}\\a.png\r\n\
-             relPath=a.png\r\nwidth=4\r\nheight=4\r\nkeyColor=80FF0A\r\nkeySeed=1,2\r\nkeyTolerance=30\r\nkeyContiguous=0\r\n\
+             relPath=a.png\r\nwidth=4\r\nheight=4\r\nkey=80FF0A,1,2,30,0\r\nkey=FFFFFF,0,0,15,1\r\n\
              layer=1\r\ncx=10.250\r\ncy=5.000\r\nscale=0.350000\r\n\
              angle=33.333\r\nflipH=1\r\nflipV=0\r\nvisible=0\r\nlocked=1\r\nopacity=80\r\n"
         );
@@ -533,7 +527,7 @@ mod tests {
         write_png(&dir.join("board.png"), 40, 20);
         image::save_png(&[0xFFFF_FFFF, 0xFF80_4020, 0xFFFF_FFFF, 0xFFFF_FFFF], 2, 2, &dir.join("w.png")).unwrap();
         let text = "[Itadeco]\r\nversion=1\r\n[board]\r\npath=board.png\r\ncrop=10,5,20,10\r\n\
-                    [sticker]\r\npath=w.png\r\nwhiteKey=1\r\n[sticker]\r\npath=w.png\r\ncrop=bad\r\nkeyColor=zz\r\n";
+                    [sticker]\r\npath=w.png\r\nwhiteKey=1\r\n[sticker]\r\npath=w.png\r\ncrop=bad\r\nkey=zz,1,1,1,1\r\nkey=FFFFFF,1\r\n";
         std::fs::write(dir.join("e.itdc"), text).unwrap();
         let p = load(&dir.join("e.itdc")).unwrap().project;
         let b = p.board.as_ref().unwrap();

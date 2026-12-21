@@ -121,10 +121,10 @@ impl LayerItem {
     /// 読込用：加工の設定を当てる（位置は保存された値のまま）。代替画像のときは設定だけ持つ
     /// （代替画像は加工後の大きさで作られているため、そのまま使う）
     pub fn init_edit(&mut self, e: ImageEdit) {
-        self.edit = e;
         if !self.missing {
             self.image = edit::apply(&self.source, &e);
         }
+        self.edit = e;
     }
 
     /// 加工を変え、残る範囲の左上が元画像の中でどれだけ動いたか（新 − 旧、元画像の px）を返す。
@@ -135,8 +135,8 @@ impl LayerItem {
         }
         let (sw, sh) = (self.source.w, self.source.h);
         let (old, new) = (self.edit.rect(sw, sh), e.rect(sw, sh));
-        self.edit = e;
         self.image = edit::apply(&self.source, &e);
+        self.edit = e;
         // (左上のずれ x, y, 中心のずれ x, y)
         let dx = new.x as f32 - old.x as f32;
         let dy = new.y as f32 - old.y as f32;
@@ -586,7 +586,7 @@ pub(crate) mod tests {
         p.stickers[0].scale = 2.0;
         let (cx, cy) = (p.stickers[0].cx, p.stickers[0].cy);
         // 右半分（x 5〜10）だけ残す → 中心は画像の右へ 2.5px、拡大率 2・90°回転で板の下へ 5px
-        p.set_sticker_edit(0, ImageEdit { crop: Some(Crop { x: 5, y: 0, w: 5, h: 10 }), key: None });
+        p.set_sticker_edit(0, ImageEdit { crop: Some(Crop { x: 5, y: 0, w: 5, h: 10 }), keys: vec![] });
         let it = &p.stickers[0];
         assert_eq!((it.img_w(), it.img_h()), (5, 10));
         assert!((it.cx - cx).abs() < 1e-4 && (it.cy - (cy + 5.0)).abs() < 1e-4, "{} {}", it.cx, it.cy);
@@ -603,7 +603,7 @@ pub(crate) mod tests {
         use crate::core::edit::Crop;
         let mut p = project_with(1);
         let (cx, cy) = (p.stickers[0].cx, p.stickers[0].cy);
-        p.set_board_edit(ImageEdit { crop: Some(Crop { x: 4, y: 3, w: 100, h: 50 }), key: None });
+        p.set_board_edit(ImageEdit { crop: Some(Crop { x: 4, y: 3, w: 100, h: 50 }), keys: vec![] });
         let b = p.board.as_ref().unwrap();
         assert_eq!((b.img_w(), b.img_h(), b.cx, b.cy), (100, 50, 50.0, 25.0));
         assert_eq!((p.stickers[0].cx, p.stickers[0].cy), (cx - 4.0, cy - 3.0));

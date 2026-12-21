@@ -14,7 +14,7 @@ use std::sync::Arc;
 /// プレビューに使う縮小段の長辺の上限（これ以下になる段を使う）
 const PREVIEW_MAX: usize = 1024;
 /// 市松模様（透明部分の目印）の1マス
-const CHECKER: f32 = 10.0;
+const CHECKER: f32 = 6.0;
 
 /// 編集する画像
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -46,14 +46,14 @@ pub struct ImageEditor {
     edit: ImageEdit,
     orig: ImageEdit,
     tool: Tool,
-    /// 透明化を外している間も覚えておく値
+    /// 透明化の許容範囲・つながり（すべての透明化に共通で当てる）
     tolerance: u8,
     contiguous: bool,
     /// プレビューに使う縮小段
     level: usize,
     texture: Option<egui::TextureHandle>,
     /// テクスチャを作った時の透明化の設定（変わったら作り直す）
-    texture_key: Option<Option<ColorKey>>,
+    texture_keys: Option<Vec<ColorKey>>,
     /// 切り抜きのドラッグを始めた位置（元画像の px）
     drag_from: Option<(u32, u32)>,
     /// 表示の向き（時計回りに 90°×quarter）。キャンバスでの見た目に近い向きで出す
@@ -79,7 +79,7 @@ impl ImageEditor {
         }
         let src = it.source.clone();
         let level = src.levels.iter().position(|l| l.w.max(l.h) <= PREVIEW_MAX).unwrap_or(src.levels.len() - 1);
-        let key = it.edit.key;
+        let key = it.edit.keys.last().copied();
         // 板の回転・ステッカーの回転を合わせた見た目の向き（表示回転は含めない）
         let angle = match target {
             Target::Board => prj.board_angle(),
@@ -88,14 +88,14 @@ impl ImageEditor {
         Ok(ImageEditor {
             target,
             src,
-            edit: it.edit,
-            orig: it.edit,
-            tool: if it.edit.key.is_some() && it.edit.crop.is_none() { Tool::Key } else { Tool::Crop },
+            edit: it.edit.clone(),
+            orig: it.edit.clone(),
+            tool: if !it.edit.keys.is_empty() && it.edit.crop.is_none() { Tool::Key } else { Tool::Crop },
             tolerance: key.map_or(TOLERANCE_DEF, |k| k.tolerance),
             contiguous: key.is_none_or(|k| k.contiguous),
             level,
             texture: None,
-            texture_key: None,
+            texture_keys: None,
             drag_from: None,
             quarter: quarter_of(angle),
             flip: match target {
@@ -114,11 +114,11 @@ impl ImageEditor {
 
     // 透明化だけ当てた縮小段をテクスチャにする（切り抜きは枠で示すので当てない）
     fn update_texture(&mut self, ctx: &egui::Context) {
-        if self.texture.is_some() && self.texture_key == Some(self.edit.key) {
+        if self.texture.is_some() && self.texture_keys.as_ref() == Some(&self.edit.keys) {
             return;
         }
         let lv = &self.src.levels[self.level];
-        let scaled = ImageEdit { crop: None, key: self.edit.key }.scaled(self.level);
+        let scaled = ImageEdit { crop: None, keys: self.edit.keys.clone() }.scaled(self.level);
         let (px, w, h) = edit::apply_px(&lv.px, lv.w as u32, lv.h as u32, &scaled);
         let pixels = px.par_iter().map(|&c| Color32::from_rgba_premultiplied((c >> 16) as u8, (c >> 8) as u8, c as u8, (c >> 24) as u8)).collect();
         let image = egui::ColorImage::new([w as usize, h as usize], pixels);
@@ -126,14 +126,33 @@ impl ImageEditor {
             Some(t) => t.set(image, TextureOptions::LINEAR),
             None => self.texture = Some(ctx.load_texture("image_edit", image, TextureOptions::LINEAR)),
         }
-        self.texture_key = Some(self.edit.key);
+        self.texture_keys = Some(self.edit.keys.clone());
     }
 
-    /// 透明化の設定を、画面の値（許容範囲・つながり）で更新する
+    /// 透明化の設定を、画面の値（許容範囲・つながり）で更新する（すべての所に共通）
     fn sync_key(&mut self) {
-        if let Some(k) = &mut self.edit.key {
+        for k in &mut self.edit.keys {
             k.tolerance = self.tolerance;
             k.contiguous = self.contiguous;
+        }
+    }
+
+    /// 元画像の (x, y) をクリックした：透明になっている所ならその透明化を取り消し、
+    /// そうでなければその色を透明にする所として加える
+    fn toggle_key(&mut self, x: u32, y: u32) {
+        // どの透明化が消しているかはプレビューの縮小段で調べる（原寸で全部やり直すと重い）
+        let lv = &self.src.levels[self.level];
+        let (lx, ly) = (x >> self.level, y >> self.level);
+        let scaled = ImageEdit { crop: None, keys: self.edit.keys.clone() }.scaled(self.level);
+        if let Some(i) = scaled.keys.iter().rposition(|k| edit::key_hits(&lv.px, lv.w as u32, lv.h as u32, k, lx, ly)) {
+            self.edit.keys.remove(i);
+            return;
+        }
+        let lv0 = &self.src.levels[0];
+        let [r, g, b, a] = edit::unpremultiply(lv0.px[y as usize * lv0.w + x as usize]);
+        // もともと透明な所をクリックしたときは何もしない
+        if a > 0 {
+            self.edit.keys.push(ColorKey { rgb: [r, g, b], seed: (x, y), tolerance: self.tolerance, contiguous: self.contiguous });
         }
     }
 
@@ -147,6 +166,11 @@ impl ImageEditor {
         egui::Modal::new(egui::Id::unique("image_edit")).show(ctx, |ui| {
             ui.add_enabled_ui(active, |ui| self.contents(ui, area, &mut ok, &mut cancel));
         });
+        // 操作で透明化が変わったら、次のフレームでプレビューを作り直して描く
+        // （入力が無いと次のフレームが来ず、古いプレビューのままになるため）
+        if self.texture_keys.as_ref() != Some(&self.edit.keys) {
+            ctx.request_repaint();
+        }
         if !active {
             return Outcome::Open;
         }
@@ -164,11 +188,11 @@ impl ImageEditor {
             Target::Board => {
                 let (w, h) = (self.src.w, self.src.h);
                 let cropped = self.edit.rect(w, h) != self.orig.rect(w, h);
-                prj.set_board_edit(self.edit);
+                prj.set_board_edit(self.edit.clone());
                 cropped
             }
             Target::Sticker(i) => {
-                prj.set_sticker_edit(i, self.edit);
+                prj.set_sticker_edit(i, self.edit.clone());
                 false
             }
         };
@@ -184,7 +208,7 @@ impl ImageEditor {
         });
         ui.label(match self.tool {
             Tool::Crop => "残したい範囲をドラッグで囲んでください。",
-            Tool::Key => "消したい色（背景など）をクリックしてください。市松模様の所が透明になります。",
+            Tool::Key => "消したい所をクリックすると透明になります（何か所でも可）。透明にした所をもう一度クリックすると元に戻ります。",
         });
         ui.add_space(4.0);
         self.preview(ui, area);
@@ -209,20 +233,24 @@ impl ImageEditor {
                 }
                 Tool::Key => {
                     ui.horizontal(|ui| {
-                        match self.edit.key {
-                            Some(k) => {
-                                ui.label("透明にする色:");
-                                let (rect, _) = ui.allocate_exact_size(vec2(36.0, 16.0), Sense::hover());
+                        let n = self.edit.keys.len();
+                        if n == 0 {
+                            ui.label("透明にした所: なし");
+                        } else {
+                            ui.label(format!("透明にした所: {n} か所"));
+                            // 色見本（多いときは新しいものから）
+                            for k in self.edit.keys.iter().rev().take(12) {
+                                let (rect, resp) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
                                 ui.painter().rect_filled(rect, 2.0, Color32::from_rgb(k.rgb[0], k.rgb[1], k.rgb[2]));
                                 ui.painter().rect_stroke(rect, 2.0, Stroke::new(1.0, Color32::GRAY), StrokeKind::Inside);
-                                ui.label(format!("#{:02X}{:02X}{:02X}", k.rgb[0], k.rgb[1], k.rgb[2]));
-                            }
-                            None => {
-                                ui.label("透明にする色: （未指定）");
+                                resp.on_hover_text(format!("#{:02X}{:02X}{:02X}", k.rgb[0], k.rgb[1], k.rgb[2]));
                             }
                         }
-                        if ui.add_enabled(self.edit.key.is_some(), egui::Button::new("透明化を解除")).clicked() {
-                            self.edit.key = None;
+                        if ui.add_enabled(n > 0, egui::Button::new("最後の1つを取り消す")).clicked() {
+                            self.edit.keys.pop();
+                        }
+                        if ui.add_enabled(n > 0, egui::Button::new("すべて解除")).clicked() {
+                            self.edit.keys.clear();
                         }
                     });
                     ui.horizontal(|ui| {
@@ -331,12 +359,7 @@ impl ImageEditor {
                     && let Some(p) = resp.interact_pointer_pos()
                 {
                     let (x, y) = to_px(p);
-                    let lv = &self.src.levels[0];
-                    let [r, g, b, a] = edit::unpremultiply(lv.px[y as usize * lv.w + x as usize]);
-                    // もともと透明な所をクリックしたときは何もしない
-                    if a > 0 {
-                        self.edit.key = Some(ColorKey { rgb: [r, g, b], seed: (x, y), tolerance: self.tolerance, contiguous: self.contiguous });
-                    }
+                    self.toggle_key(x, y);
                 }
             }
         }
