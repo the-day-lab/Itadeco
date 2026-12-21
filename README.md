@@ -60,7 +60,6 @@ PNG (with transparency; recommended for stickers), JPEG, BMP, GIF (first frame) 
 
 ## Files
 - A project (`.itdc`) is a UTF-8 text file. Images are not embedded; their locations (absolute path and path relative to the `.itdc`) are recorded, so moving the whole folder still works.
-- `.bsd` files from the app's former name, BoardStickerDesigner, open as they are.
 - The zoom step per wheel notch and the rotation step can be changed in View → Settings and are saved to `Itadeco.ini` next to the exe.
 
 ## Build
