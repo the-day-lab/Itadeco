@@ -118,6 +118,8 @@ fn main() -> eframe::Result {
         .with_inner_size([1280.0, 800.0])
         .with_min_inner_size([800.0, 520.0])
         .with_drag_and_drop(true);
+    // 題名バー・タスクバーのアイコン（指定しないと egui の既定アイコンになる）
+    viewport = gui::icon::with_app_icon(viewport);
     // 初期サイズは作業領域の 90% に収め、中央に置く（タスクバーに隠れないように。C版と同じ）
     if let Some(([x, y], [w, h])) = gui::win32::work_area() {
         const FRAME_H: f32 = 32.0; // 題名バーと枠の高さ（位置・大きさは枠を含めて考える）

@@ -3,6 +3,7 @@
 pub mod app;
 mod canvas;
 mod dialogs;
+pub mod icon;
 pub mod msgbox;
 mod panel;
 pub mod recovery;

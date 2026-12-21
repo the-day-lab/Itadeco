@@ -1,5 +1,8 @@
 #pragma code_page(65001)
 
+// アイコン（ID 101。exe のアイコン・ウィンドウのアイコンに使う。元絵は docs/spec/icon/make.py）
+101 ICON "app.ico"
+
 // 見た目・高 DPI・対応 OS の申告（1 = 実行ファイル用、24 = RT_MANIFEST）
 1 24 "app.manifest"
 

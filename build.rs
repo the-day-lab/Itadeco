@@ -1,8 +1,9 @@
-//! manifest（res/app.manifest）と版数を exe に埋め込む
+//! アイコン（res/app.ico）・manifest（res/app.manifest）・版数を exe に埋め込む
 
 fn main() {
     println!("cargo:rerun-if-changed=res/resource.rc");
     println!("cargo:rerun-if-changed=res/app.manifest");
+    println!("cargo:rerun-if-changed=res/app.ico");
     // 版数は Cargo.toml の version から渡す
     let version: Vec<String> = ["MAJOR", "MINOR", "PATCH"]
         .iter()
