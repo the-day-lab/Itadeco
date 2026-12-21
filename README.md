@@ -58,6 +58,10 @@ To check real sizes, set the board's length (e.g. 154.0 cm) with Edit → Board 
 ## Supported images
 PNG (with transparency; recommended for stickers), JPEG, BMP, GIF (first frame) and WebP. Export is PNG.
 
+## Sample boards
+`samples/boards` contains seven common board shapes drawn from scratch (no product images are used), free to use for trying out the app:
+round, semi-hammer, hammerhead, square tail, pintail, swallowtail and fishtail. Each is 640×3000 px with a transparent background.
+
 ## Files
 - A project (`.itdc`) is a UTF-8 text file. Images are not embedded; their locations (absolute path and path relative to the `.itdc`) are recorded, so moving the whole folder still works.
 - The zoom step per wheel notch and the rotation step can be changed in View → Settings and are saved to `Itadeco.ini` next to the exe.
