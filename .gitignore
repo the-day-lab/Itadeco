@@ -1,0 +1,17 @@
+# ビルド成果物
+*.exe
+*.pdb
+*.res
+
+# Rust のビルド出力（.cargo/config.toml で obj/ に出す。Cargo.lock は exe を作るためコミットする）
+/obj/
+/target/
+
+# アプリが終了時に書く設定ファイル・異常終了時の復旧ファイル
+*.ini
+*_復旧.itdc
+
+# Windows 一般
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/

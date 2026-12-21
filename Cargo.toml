@@ -1,0 +1,51 @@
+# Itadeco（スノーボード／スキー板ステッカー配置シミュレーター。Rust / egui）
+[package]
+name = "itadeco"
+version = "0.1.0"
+edition = "2024"
+description = "スノーボード／スキー板の画像にステッカー画像を並べ、貼る前に仕上がりを確かめる Windows 用 GUI ツール"
+license = "MIT"
+publish = false
+build = "build.rs"
+
+# 画面に依存しない部分（レイヤー・履歴・.itdc・設定・画像・描画）。自動テストの対象
+[lib]
+name = "itadeco"
+path = "src/lib.rs"
+
+[[bin]]
+name = "Itadeco"
+path = "src/main.rs"
+
+[dependencies]
+# 画面（Hayanami と同じ版・同じ構成。描画は wgpu の DX12、GPU が無ければ WARP）
+eframe = { version = "0.37", default-features = false, features = ["wgpu", "default_fonts"] }
+egui = "0.37"
+# 日本語フォント（Yu Gothic UI）の書体番号を名前で探す
+ttf-parser = "0.25"
+# ファイル選択ダイアログ（Windows 標準の「開く」「保存」画面）
+rfd = { version = "0.15", default-features = false }
+# 画像の読込（EXIF の向き）と PNG 書き出し
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "webp"] }
+# 拡縮・回転・合成の並列化
+rayon = "1.12"
+# ANSI（CP932）で保存された .itdc・.bsd・ini の読み書き
+encoding_rs = "0.8"
+# Win32 API は、クレートに無い最小限だけ（警告音・作業領域の大きさ）
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+# manifest（高 DPI・コモンコントロール v6）を exe に埋め込む
+embed-resource = "3"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

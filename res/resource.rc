@@ -1,0 +1,34 @@
+#pragma code_page(65001)
+
+// 見た目・高 DPI・対応 OS の申告（1 = 実行ファイル用、24 = RT_MANIFEST）
+1 24 "app.manifest"
+
+// 版数（エクスプローラーの「プロパティ → 詳細」に出る）。APP_VER_* は build.rs が Cargo.toml の version から渡す
+#define APP_STR2(x) #x
+#define APP_STR(x) APP_STR2(x)
+#define APP_VER_STR APP_STR(APP_VER_MAJOR.APP_VER_MINOR.APP_VER_PATCH)
+
+1 VERSIONINFO
+FILEVERSION APP_VER_MAJOR, APP_VER_MINOR, APP_VER_PATCH, 0
+PRODUCTVERSION APP_VER_MAJOR, APP_VER_MINOR, APP_VER_PATCH, 0
+FILEFLAGSMASK 0x3f
+FILEFLAGS 0x0
+FILEOS 0x40004
+FILETYPE 0x1
+FILESUBTYPE 0x0
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "041104B0"
+        BEGIN
+            VALUE "FileDescription", "Itadeco（板ステッカー配置シミュレーター）"
+            VALUE "FileVersion", APP_VER_STR
+            VALUE "ProductName", "Itadeco"
+            VALUE "ProductVersion", APP_VER_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0411, 0x04B0
+    END
+END

@@ -1,0 +1,8 @@
+# 中間ファイルは obj/ 配下へ（プロジェクトルートと Sandbox へのコピー対象を汚さない）
+[build]
+target-dir = "obj/rust-target"
+
+# C ランタイムを静的リンク（Sandbox など VC++ ランタイムの無い環境でも動かすため）
+[target.x86_64-pc-windows-msvc]
+# CPU 最適化は C版（gcc -O2、追加の -march なし）と同じ x86-64 標準のままにする
+rustflags = ["-C", "target-feature=+crt-static"]
