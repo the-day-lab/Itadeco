@@ -660,6 +660,51 @@ impl App {
         });
     }
 
+    /// 右クリックのメニュー（キャンバス・レイヤー一覧共通）。押した所のステッカーを選んだ状態で出る。
+    /// ステッカーを選んでいればステッカーの操作、そうでなければ板と全体の操作
+    fn context_menu(&self, ui: &mut egui::Ui, out: &mut Option<Cmd>) {
+        let prj = &self.prj;
+        let Some(board) = &prj.board else {
+            self.menu_item(ui, "板を開く(B)...", Cmd::OpenBoard, true, out);
+            return;
+        };
+        match prj.selected_item() {
+            Some(it) => {
+                let editable = it.is_editable();
+                self.menu_item(ui, "画像を編集(G)...", Cmd::EditSticker, editable && !it.missing, out);
+                self.menu_item(ui, "サイズを cm で指定(Z)...", Cmd::StickerSize, editable, out);
+                ui.separator();
+                self.menu_item(ui, "複製(C)", Cmd::Duplicate, true, out);
+                self.menu_item(ui, "削除(D)", Cmd::Delete, editable, out);
+                ui.separator();
+                self.check_item(ui, "左右反転(H)", Cmd::FlipH, editable, it.flip_h, out);
+                self.check_item(ui, "上下反転(V)", Cmd::FlipV, editable, it.flip_v, out);
+                ui.separator();
+                self.menu_item(ui, "1つ前面へ(F)", Cmd::Forward, true, out);
+                self.menu_item(ui, "1つ背面へ(B)", Cmd::Backward, true, out);
+                self.menu_item(ui, "最前面へ(T)", Cmd::Front, true, out);
+                self.menu_item(ui, "最背面へ(M)", Cmd::Back, true, out);
+                self.menu_item(ui, "レイヤー番号を指定(N)...", Cmd::LayerNumber, true, out);
+                ui.separator();
+                self.check_item(ui, "表示する(S)", Cmd::Visible, true, it.visible, out);
+                self.check_item(ui, "ロックする(K)", Cmd::Lock, true, it.locked, out);
+            }
+            None => {
+                self.menu_item(ui, "ステッカーを追加(T)...", Cmd::AddSticker, true, out);
+                ui.separator();
+                self.menu_item(ui, "板の画像を編集(I)...", Cmd::EditBoard, !board.missing, out);
+                self.menu_item(ui, "板を回転(R)...", Cmd::BoardRot, true, out);
+                self.menu_item(ui, "板の実寸を設定(L)...", Cmd::BoardLen, true, out);
+                ui.separator();
+                self.menu_item(ui, "全体表示(F)", Cmd::Fit, true, out);
+                self.menu_item(ui, "等倍表示(A)", Cmd::Actual, true, out);
+                self.menu_item(ui, "表示回転をリセット(V)", Cmd::RotReset, self.canvas.view.view_angle != 0.0, out);
+                ui.separator();
+                self.menu_item(ui, "すべてのステッカーを表示(S)", Cmd::ShowAll, prj.stickers.iter().any(|s| !s.visible), out);
+            }
+        }
+    }
+
     fn toolbar(&self, ui: &mut egui::Ui, out: &mut Option<Cmd>) {
         let has_sel = self.prj.selected.is_some();
         let editable = self.prj.is_editable(self.prj.selected) && self.prj.selected_item().is_some_and(|s| !s.missing);
@@ -754,13 +799,19 @@ impl eframe::App for App {
             ui.add_enabled_ui(!dialog_open, |ui| self.toolbar(ui, &mut cmd));
         });
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
-        egui::Panel::right("panel").resizable(false).exact_size(PANEL_W).show(ui, |ui| {
-            ui.add_enabled_ui(!dialog_open, |ui| self.panel.show(ui, &mut self.prj));
-        });
+        let list = egui::Panel::right("panel")
+            .resizable(false)
+            .exact_size(PANEL_W)
+            .show(ui, |ui| ui.add_enabled_ui(!dialog_open, |ui| self.panel.show(ui, &mut self.prj)).inner)
+            .inner;
         let keys = !dialog_open && !menu_open && !ctx.text_edit_focused();
-        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-            self.canvas.show(ui, &mut self.prj, &self.settings, keys);
-        });
+        let canvas = egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.canvas.show(ui, &mut self.prj, &self.settings, keys)).inner;
+        // 右クリックのメニュー（ダイアログ表示中・ドラッグ中は出さない）
+        if !dialog_open && !self.busy() {
+            for resp in std::iter::once(canvas).chain(list) {
+                resp.context_menu(|ui| self.context_menu(ui, &mut cmd));
+            }
+        }
 
         // 起動時に渡されたファイル（描画先の大きさが決まってから開く）
         if let Some(files) = self.startup.take() {

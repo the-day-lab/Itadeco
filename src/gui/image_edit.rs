@@ -58,6 +58,8 @@ pub struct ImageEditor {
     drag_from: Option<(u32, u32)>,
     /// 表示の向き（時計回りに 90°×quarter）。キャンバスでの見た目に近い向きで出す
     quarter: u8,
+    /// 表示の左右・上下反転（ステッカーの反転。元画像の向きで反転してから回す）
+    flip: (bool, bool),
 }
 
 /// 角度（度）に近い 90° 単位の向き（0〜3）
@@ -96,6 +98,10 @@ impl ImageEditor {
             texture_key: None,
             drag_from: None,
             quarter: quarter_of(angle),
+            flip: match target {
+                Target::Board => (false, false),
+                Target::Sticker(_) => (it.flip_h, it.flip_v),
+            },
         })
     }
 
@@ -255,18 +261,26 @@ impl ImageEditor {
         let k = (area.x / vw).min(area.y / vh);
         let (resp, painter) = ui.allocate_painter(vec2(vw * k, vh * k), Sense::click_and_drag());
         let rect = resp.rect;
-        // 元画像の座標 ⇔ 向きを変えた表示の座標（どちらも px、時計回りに 90°×q）
-        let to_view = move |x: f32, y: f32| match q {
-            1 => (h - y, x),
-            2 => (w - x, h - y),
-            3 => (y, w - x),
-            _ => (x, y),
+        // 元画像の座標 ⇔ 向きを変えた表示の座標（どちらも px。反転してから時計回りに 90°×q）
+        let (fh, fv) = self.flip;
+        let flip = move |x: f32, y: f32| (if fh { w - x } else { x }, if fv { h - y } else { y });
+        let to_view = move |x: f32, y: f32| {
+            let (x, y) = flip(x, y);
+            match q {
+                1 => (h - y, x),
+                2 => (w - x, h - y),
+                3 => (y, w - x),
+                _ => (x, y),
+            }
         };
-        let from_view = move |u: f32, v: f32| match q {
-            1 => (v, h - u),
-            2 => (w - u, h - v),
-            3 => (w - v, u),
-            _ => (u, v),
+        let from_view = move |u: f32, v: f32| {
+            let (x, y) = match q {
+                1 => (v, h - u),
+                2 => (w - u, h - v),
+                3 => (w - v, u),
+                _ => (u, v),
+            };
+            flip(x, y)
         };
         checker(&painter, rect);
         if let Some(t) = &self.texture {

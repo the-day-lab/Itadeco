@@ -456,8 +456,8 @@ impl Canvas {
     }
 
     /// キャンバスを描き、マウス・キー操作を処理する。keys はキー操作を受けてよいか
-    /// （入力欄の編集中・ダイアログ表示中は受けない）
-    pub fn show(&mut self, ui: &mut egui::Ui, prj: &mut Project, s: &Settings, keys: bool) {
+    /// （入力欄の編集中・ダイアログ表示中は受けない）。右クリックのメニューを付けるための応答を返す
+    pub fn show(&mut self, ui: &mut egui::Ui, prj: &mut Project, s: &Settings, keys: bool) -> egui::Response {
         let ctx = ui.ctx().clone();
         self.ppp = ctx.pixels_per_point();
         let full = ui.available_rect_before_wrap();
@@ -507,8 +507,13 @@ impl Canvas {
                     match b {
                         egui::PointerButton::Primary => self.on_left_down(prj, x, y, space, r_key),
                         egui::PointerButton::Middle => self.start_pan(prj, x, y, b),
-                        // 右ドラッグ：全体の表示を回転（FR-45、Shift で刻み）
-                        _ if prj.board.is_some() => self.start_view_rotate(x, y, b),
+                        // 右ボタン：押した所のステッカーを選び（右クリックのメニューの対象）、
+                        // そのままドラッグすれば全体の表示を回転（FR-45、Shift で刻み）
+                        _ if prj.board.is_some() => {
+                            let (bx, by) = self.view.screen_to_board(prj, x, y);
+                            prj.select(prj.hit_test(bx, by));
+                            self.start_view_rotate(x, y, b);
+                        }
                         _ => {}
                     }
                     if self.drag != Drag::None {
@@ -571,6 +576,10 @@ impl Canvas {
                 self.nudging = false;
             }
         }
+        // 右クリック（ドラッグしなかった）なら、押してから離すまでのわずかな表示回転を取り消す
+        if resp.secondary_clicked() && prj.board.is_some() && self.view.view_angle != self.drag_angle {
+            self.view.set_view_angle(self.drag_angle);
+        }
         if resp.hovered() || self.drag != Drag::None {
             ctx.set_cursor_icon(self.cursor_for(prj, space, r_key));
         }
@@ -587,6 +596,7 @@ impl Canvas {
             }
         };
         self.paint(ui, prj, rect, preview);
+        resp
     }
 
     fn paint(&mut self, ui: &egui::Ui, prj: &Project, rect: Rect, preview: bool) {

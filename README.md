@@ -40,6 +40,7 @@ To check real sizes, set the board's length (e.g. 154.0 cm) with Edit → Board 
 | Drag the board or empty space, middle-drag, Space + drag | Pan |
 | Wheel | Zoom around the cursor |
 | Shift + wheel | Rotate the selected sticker by 15° (with Ctrl: 1°); with nothing selected, rotate the view |
+| Right-click | Menu for the sticker under the cursor (or the board when on empty space); also in the layer list |
 | Right-drag, R + drag | Rotate the view (not saved) |
 | Arrow keys (Shift) | Move by 1 px (10 px) |
 

@@ -122,26 +122,30 @@ impl Panel {
         self.drag_row.is_some()
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, prj: &mut Project) {
+    /// 一覧とプロパティ欄を描く。一覧の応答（右クリックのメニューを付ける）を返す
+    pub fn show(&mut self, ui: &mut egui::Ui, prj: &mut Project) -> Option<egui::Response> {
         ui.add_space(8.0);
         ui.label("レイヤー一覧（上が手前）");
         let props_h = 22.0 + FIELD_STEP * FIELDS.len() as f32 + 16.0;
         let list_h = (ui.available_height() - props_h - 8.0).max(ROW_H * 3.0);
         let frame = egui::Frame::new().fill(Color32::WHITE).stroke(Stroke::new(1.0, Color32::from_gray(0x82)));
-        frame.show(ui, |ui| {
-            ui.set_min_size(vec2(ui.available_width(), list_h));
-            ui.set_max_height(list_h);
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.list(ui, prj));
-        });
+        let resp = frame
+            .show(ui, |ui| {
+                ui.set_min_size(vec2(ui.available_width(), list_h));
+                ui.set_max_height(list_h);
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.list(ui, prj)).inner
+            })
+            .inner;
         ui.add_space(8.0);
         ui.label("プロパティ（Enter で確定）");
         self.fields(ui, prj);
+        resp
     }
 
     // ---- 一覧 ----
-    fn list(&mut self, ui: &mut egui::Ui, prj: &mut Project) {
+    fn list(&mut self, ui: &mut egui::Ui, prj: &mut Project) -> Option<egui::Response> {
         if prj.board.is_none() {
-            return;
+            return None;
         }
         let rows = prj.stickers.len() + 1;
         let width = ui.available_width();
@@ -164,6 +168,11 @@ impl Panel {
         let resp = ui.interact(ui.clip_rect().intersect(area.expand2(vec2(0.0, 1000.0))), ui.scope_id().with("list"), Sense::click_and_drag());
         let row_at = |y: f32| ((y - area.min.y) / ROW_H).floor();
 
+        // 右ボタンを押した行を選ぶ（右クリックのメニューの対象。板の行・空き部分は選択解除）
+        if let Some(p) = resp.interact_pointer_pos().filter(|_| ui.input(|i| i.pointer.secondary_pressed()) && resp.is_pointer_button_down_on()) {
+            let row = row_at(p.y);
+            prj.select((row >= 0.0).then(|| index_of_row(prj, row as usize)).flatten());
+        }
         // 押した時点で選択・切り替えを行う（C版と同じ。ドラッグはそのまま並べ替えになる）
         let (pressed, released) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_released()));
         if let Some(p) = resp.interact_pointer_pos().filter(|_| pressed && resp.is_pointer_button_down_on()) {
@@ -241,6 +250,7 @@ impl Panel {
                 painter.rect_filled(Rect::from_min_size(pos2(rc.min.x, y), vec2(rc.width(), 3.0)), 0.0, visuals.hyperlink_color);
             }
         }
+        Some(resp)
     }
 
     // ---- プロパティ欄 ----
