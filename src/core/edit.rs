@@ -4,7 +4,8 @@
 //! 元画像へ設定値を当てた画像を使う（設定を外せば元に戻る。元に戻す／やり直しも効く）。
 //! 座標はすべて元画像（EXIF の向きを反映したもの）の原寸 px。
 
-use super::raster::Img;
+use super::raster::{Img, Level, half, unpremultiply_px};
+use rayon::prelude::*;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -68,33 +69,13 @@ impl ImageEdit {
     pub fn rect(&self, w: u32, h: u32) -> Crop {
         self.crop.and_then(|c| c.clamp(w, h)).unwrap_or(Crop { x: 0, y: 0, w, h })
     }
-
-    /// 縮小段 level（1/2^level の大きさ）用に座標を縮めた設定（編集画面のプレビュー用）
-    pub fn scaled(&self, level: usize) -> ImageEdit {
-        let d = |v: u32| v >> level;
-        let up = |v: u32| v.div_ceil(1 << level).max(1);
-        ImageEdit {
-            crop: self.crop.map(|c| Crop { x: d(c.x), y: d(c.y), w: up(c.w), h: up(c.h) }),
-            keys: self.keys.iter().map(|k| ColorKey { seed: (d(k.seed.0), d(k.seed.1)), ..*k }).collect(),
-        }
-    }
-}
-
-/// 乗算済み BGRA の画素を、乗算前の (R, G, B, A) にする
-pub fn unpremultiply(p: u32) -> [u8; 4] {
-    let a = (p >> 24) as u8;
-    if a == 0 {
-        return [0, 0, 0, 0];
-    }
-    let un = |c: u32| ((c & 0xFF) * 255 / u32::from(a)).min(255) as u8;
-    [un(p >> 16), un(p >> 8), un(p), a]
 }
 
 /// 消す色との差（0〜255。各チャンネルの差の最大）。
 /// 透明な画素は差 255（もう消えているので触らない。「つながった部分」もここで止まり、
 /// 透明な背景を伝って別の所まで消えることがない）
 fn distance(p: u32, rgb: [u8; 3]) -> u8 {
-    let [r, g, b, a] = unpremultiply(p);
+    let [r, g, b, a] = unpremultiply_px(p);
     if a == 0 {
         return 255;
     }
@@ -128,9 +109,8 @@ fn apply_key(px: &mut [u32], w: usize, h: usize, k: &ColorKey) {
     // 許容範囲の外側をなめらかにする幅（許容範囲の 1/3、最低 6 段）
     let soft = (limit / 3).max(6);
     if !k.contiguous {
-        for p in px.iter_mut() {
-            *p = fade(*p, keep_factor(distance(*p, k.rgb), limit, soft));
-        }
+        // 画素ごとに独立なので全コアで分担する
+        px.par_iter_mut().for_each(|p| *p = fade(*p, keep_factor(distance(*p, k.rgb), limit, soft)));
         return;
     }
     // 起点から、なめらかにする幅まで含めて上下左右につながった画素だけを消す
@@ -176,32 +156,62 @@ fn apply_key(px: &mut [u32], w: usize, h: usize, k: &ColorKey) {
 
 /// 画素列 px（w×h）に加工を当て、(画素, 幅, 高さ) を返す。透明化 → 切り抜きの順
 pub fn apply_px(px: &[u32], w: u32, h: u32, e: &ImageEdit) -> (Vec<u32>, u32, u32) {
-    let mut out = px.to_vec();
-    for k in &e.keys {
-        apply_key(&mut out, w as usize, h as usize, k);
-    }
     let r = e.rect(w, h);
-    if r.is_whole(w, h) {
-        return (out, w, h);
-    }
+    // 透明化が無ければ、元の画素から残る範囲だけを写す（全体を写してから切り抜かない）
+    let keyed;
+    let px = if e.keys.is_empty() {
+        px
+    } else {
+        let mut out = px.to_vec();
+        for k in &e.keys {
+            apply_key(&mut out, w as usize, h as usize, k);
+        }
+        if r.is_whole(w, h) {
+            return (out, w, h);
+        }
+        keyed = out;
+        &keyed
+    };
     let mut cut = Vec::with_capacity(r.w as usize * r.h as usize);
     for y in r.y..r.y + r.h {
         let start = (y * w + r.x) as usize;
-        cut.extend_from_slice(&out[start..start + r.w as usize]);
+        cut.extend_from_slice(&px[start..start + r.w as usize]);
     }
     (cut, r.w, r.h)
 }
 
-/// 透明化 k を当てると (x, y) の画素が半分以上透明になるか（クリックした所を消している透明化を探す）
-pub fn key_hits(px: &[u32], w: u32, h: u32, k: &ColorKey, x: u32, y: u32) -> bool {
+/// keys を順に当てたとき、(x, y) の画素を半分以上透明にした透明化の番号
+/// （クリックした所を消している透明化を探す。前の透明化で消えた所は後の「つながった部分」が通れないので、順に当てて調べる）
+pub fn key_at(px: &[u32], w: u32, h: u32, keys: &[ColorKey], x: u32, y: u32) -> Option<usize> {
     if x >= w || y >= h {
-        return false;
+        return None;
     }
     let i = (y * w + x) as usize;
     let before = px[i] >> 24;
+    if before == 0 {
+        return None;
+    }
     let mut out = px.to_vec();
-    apply_key(&mut out, w as usize, h as usize, k);
-    before > 0 && (out[i] >> 24) * 2 < before
+    keys.iter().position(|k| {
+        apply_key(&mut out, w as usize, h as usize, k);
+        (out[i] >> 24) * 2 < before
+    })
+}
+
+/// 透明化だけを当て、縮小段 level の大きさにした画素（編集画面のプレビュー用）。
+/// exact：原寸で当ててから縮める（OK 後の結果と同じ）／false：縮小段に直接当てる
+/// （速いが、細い線や狭い所の扱いが原寸と少し変わる。スライダー操作中の仮の表示用）
+pub fn keyed_level(src: &Img, keys: &[ColorKey], level: usize, exact: bool) -> Level {
+    let at = if exact { 0 } else { level };
+    let lv = &src.levels[at];
+    let mut out = Level { w: lv.w, h: lv.h, px: lv.px.clone() };
+    for k in keys {
+        apply_key(&mut out.px, lv.w, lv.h, &ColorKey { seed: (k.seed.0 >> at, k.seed.1 >> at), ..*k });
+    }
+    for _ in at..level {
+        out = half(&out);
+    }
+    out
 }
 
 /// 元画像に加工を当てた画像を作る（加工なしなら元画像をそのまま共有する）
@@ -283,11 +293,19 @@ mod tests {
     }
 
     #[test]
-    fn scaled_halves_coordinates() {
-        let e = ImageEdit { crop: Some(Crop { x: 10, y: 6, w: 5, h: 3 }), keys: vec![ColorKey { seed: (9, 4), ..key(true) }] };
-        let s = e.scaled(1);
-        assert_eq!(s.crop, Some(Crop { x: 5, y: 3, w: 3, h: 2 }));
-        assert_eq!(s.keys[0].seed, (4, 2));
+    fn keyed_level_fast_and_exact_agree_on_simple_image() {
+        // 8×6 の白地に赤い縦線。縮小段 1 でも、速い方と原寸の方で同じ結果になる
+        let mut px = vec![WHITE; 8 * 6];
+        for y in 0..6 {
+            px[y * 8 + 4] = RED;
+            px[y * 8 + 5] = RED;
+        }
+        let img = Img::new(8, 6, px);
+        let keys = [ColorKey { seed: (1, 1), ..key(true) }];
+        let (exact, fast) = (keyed_level(&img, &keys, 1, true), keyed_level(&img, &keys, 1, false));
+        assert_eq!((exact.w, exact.h), (4, 3));
+        assert_eq!(exact.px, fast.px);
+        assert_eq!((exact.px[0], exact.px[2], exact.px[3]), (0, RED, WHITE));
     }
 
     #[test]
@@ -299,8 +317,9 @@ mod tests {
         e.keys.push(ColorKey { seed: (4, 0), ..key(true) });
         let (px, _, _) = apply_px(&sample(), 5, 3, &e);
         assert_eq!((px[0], px[3], px[4]), (0, RED, 0));
-        assert!(key_hits(&sample(), 5, 3, &e.keys[1], 4, 1));
-        assert!(!key_hits(&sample(), 5, 3, &e.keys[1], 0, 1));
+        assert_eq!(key_at(&sample(), 5, 3, &e.keys, 4, 1), Some(1));
+        assert_eq!(key_at(&sample(), 5, 3, &e.keys, 0, 1), Some(0));
+        assert_eq!(key_at(&sample(), 5, 3, &e.keys, 3, 1), None);
         // 透明な画素を伝って広がらない：左の列が透明で、その先の白は残る
         let mut px = vec![0u32, WHITE, RED, WHITE];
         apply_key(&mut px, 4, 1, &ColorKey { seed: (1, 0), ..key(true) });

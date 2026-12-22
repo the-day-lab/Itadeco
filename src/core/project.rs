@@ -191,9 +191,7 @@ impl Info {
             _ => {}
         }
     }
-}
 
-impl Info {
     /// 読んだ値から加工の設定を組み立てる
     fn edit(&self) -> ImageEdit {
         let mut keys = self.keys.clone();
@@ -216,8 +214,7 @@ fn parse_key(s: &str) -> Option<ColorKey> {
 
 /// "1,2,3" のようなカンマ区切りの符号なし整数（1つでも読めなければ空）
 fn uints(s: &str) -> Vec<u32> {
-    let v: Vec<Option<u32>> = s.split(',').map(|t| t.trim().parse().ok()).collect();
-    if v.iter().all(Option::is_some) { v.into_iter().flatten().collect() } else { Vec::new() }
+    s.split(',').map(|t| t.trim().parse().ok()).collect::<Option<Vec<u32>>>().unwrap_or_default()
 }
 
 /// "RRGGBB"（16進）の色

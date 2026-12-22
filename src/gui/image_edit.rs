@@ -7,8 +7,7 @@ use super::msgbox::BUTTON_SIZE;
 use egui::{Color32, Key, Pos2, Rect, Sense, Stroke, StrokeKind, TextureOptions, epaint, pos2, vec2};
 use itadeco::core::edit::{self, ColorKey, Crop, ImageEdit, TOLERANCE_DEF, TOLERANCE_MAX};
 use itadeco::core::layer::{LayerItem, Project};
-use itadeco::core::raster::Img;
-use rayon::prelude::*;
+use itadeco::core::raster::{Img, unpremultiply_px};
 use std::sync::Arc;
 
 /// プレビューに使う縮小段の長辺の上限（これ以下になる段を使う）
@@ -30,8 +29,27 @@ enum CropDrag {
     New(Pos2),
     /// 辺・角を動かす（左・上・右・下のどれを動かすか、始めた時の枠と位置）
     Edges { side: [bool; 4], start: Rect, from: Pos2 },
-    /// 枠ごと動かす
-    Move { start: Rect, from: Pos2 },
+    /// 枠ごと動かす（始めた時の切り抜き範囲。大きさは変えずに位置だけずらす）
+    Move { start: Crop, from: Pos2 },
+}
+
+impl CropDrag {
+    /// ドラッグ中の操作に当たるマウスの位置（カーソルの形用）
+    fn hit(self) -> Hit {
+        match self {
+            CropDrag::New(_) => Hit::Outside,
+            CropDrag::Edges { side, .. } => Hit::Edges(side),
+            CropDrag::Move { .. } => Hit::Inside,
+        }
+    }
+}
+
+/// プレビューのテクスチャと、それを作った時の透明化の設定
+struct Preview {
+    texture: egui::TextureHandle,
+    keys: Vec<ColorKey>,
+    /// 原寸で透明化して作ったか（false：スライダー操作中の速い仮の表示）
+    exact: bool,
 }
 
 /// 編集する画像
@@ -69,9 +87,9 @@ pub struct ImageEditor {
     contiguous: bool,
     /// プレビューに使う縮小段
     level: usize,
-    texture: Option<egui::TextureHandle>,
-    /// テクスチャを作った時の透明化の設定（変わったら作り直す）
-    texture_keys: Option<Vec<ColorKey>>,
+    preview: Option<Preview>,
+    /// 許容範囲のスライダーをドラッグ中か
+    sliding: bool,
     /// 切り抜き枠のドラッグ中の操作
     drag: Option<CropDrag>,
     /// 表示の向き（時計回りに 90°×quarter）。キャンバスでの見た目に近い向きで出す
@@ -112,8 +130,8 @@ impl ImageEditor {
             tolerance: key.map_or(TOLERANCE_DEF, |k| k.tolerance),
             contiguous: key.is_none_or(|k| k.contiguous),
             level,
-            texture: None,
-            texture_keys: None,
+            preview: None,
+            sliding: false,
             drag: None,
             quarter: quarter_of(angle),
             flip: match target {
@@ -130,21 +148,19 @@ impl ImageEditor {
         }
     }
 
-    // 透明化だけ当てた縮小段をテクスチャにする（切り抜きは枠で示すので当てない）
+    // 透明化だけ当てた画像をテクスチャにする（切り抜きは枠で示すので当てない）
     fn update_texture(&mut self, ctx: &egui::Context) {
-        if self.texture.is_some() && self.texture_keys.as_ref() == Some(&self.edit.keys) {
+        // スライダー操作中は仮の表示のままでよい
+        if self.preview.as_ref().is_some_and(|p| p.keys == self.edit.keys && (p.exact || self.sliding)) {
             return;
         }
-        let lv = &self.src.levels[self.level];
-        let scaled = ImageEdit { crop: None, keys: self.edit.keys.clone() }.scaled(self.level);
-        let (px, w, h) = edit::apply_px(&lv.px, lv.w as u32, lv.h as u32, &scaled);
-        let pixels = px.par_iter().map(|&c| Color32::from_rgba_premultiplied((c >> 16) as u8, (c >> 8) as u8, c as u8, (c >> 24) as u8)).collect();
-        let image = egui::ColorImage::new([w as usize, h as usize], pixels);
-        match &mut self.texture {
-            Some(t) => t.set(image, TextureOptions::LINEAR),
-            None => self.texture = Some(ctx.load_texture("image_edit", image, TextureOptions::LINEAR)),
-        }
-        self.texture_keys = Some(self.edit.keys.clone());
+        // 原寸で透明化してから縮める（OK 後の結果と同じに見えるように）。
+        // スライダー操作中は毎回原寸でやると重いので、縮小段で透明化した仮の表示にし、離したら作り直す
+        let exact = !self.sliding;
+        let lv = edit::keyed_level(&self.src, &self.edit.keys, self.level, exact);
+        let mut texture = self.preview.take().map(|p| p.texture);
+        super::upload_bgra(ctx, &mut texture, "image_edit", &lv.px, [lv.w, lv.h], TextureOptions::LINEAR);
+        self.preview = texture.map(|texture| Preview { texture, keys: self.edit.keys.clone(), exact });
     }
 
     /// 透明化の設定を、画面の値（許容範囲・つながり）で更新する（すべての所に共通）
@@ -158,16 +174,13 @@ impl ImageEditor {
     /// 元画像の (x, y) をクリックした：透明になっている所ならその透明化を取り消し、
     /// そうでなければその色を透明にする所として加える
     fn toggle_key(&mut self, x: u32, y: u32) {
-        // どの透明化が消しているかはプレビューの縮小段で調べる（原寸で全部やり直すと重い）
-        let lv = &self.src.levels[self.level];
-        let (lx, ly) = (x >> self.level, y >> self.level);
-        let scaled = ImageEdit { crop: None, keys: self.edit.keys.clone() }.scaled(self.level);
-        if let Some(i) = scaled.keys.iter().rposition(|k| edit::key_hits(&lv.px, lv.w as u32, lv.h as u32, k, lx, ly)) {
+        // どの透明化が消しているかは原寸で調べる（OK 後の結果と合わせる）
+        let lv0 = &self.src.levels[0];
+        if let Some(i) = edit::key_at(&lv0.px, lv0.w as u32, lv0.h as u32, &self.edit.keys, x, y) {
             self.edit.keys.remove(i);
             return;
         }
-        let lv0 = &self.src.levels[0];
-        let [r, g, b, a] = edit::unpremultiply(lv0.px[y as usize * lv0.w + x as usize]);
+        let [r, g, b, a] = unpremultiply_px(lv0.px[y as usize * lv0.w + x as usize]);
         // もともと透明な所をクリックしたときは何もしない
         if a > 0 {
             self.edit.keys.push(ColorKey { rgb: [r, g, b], seed: (x, y), tolerance: self.tolerance, contiguous: self.contiguous });
@@ -177,6 +190,8 @@ impl ImageEditor {
     /// 毎フレーム描く。OK で prj へ反映する
     pub fn show(&mut self, ctx: &egui::Context, active: bool, prj: &mut Project) -> Outcome {
         self.update_texture(ctx);
+        // 数値を入力中の Enter は入力の確定なので、OK にしない（描く前に調べる。Enter で入力欄から外れるため）
+        let typing = ctx.text_edit_focused();
         let (mut ok, mut cancel) = (false, false);
         let screen = ctx.content_rect();
         // プレビュー枠は窓の大きさに合わせる
@@ -184,15 +199,12 @@ impl ImageEditor {
         egui::Modal::new(egui::Id::unique("image_edit")).show(ctx, |ui| {
             ui.add_enabled_ui(active, |ui| self.contents(ui, area, &mut ok, &mut cancel));
         });
-        // 操作で透明化が変わったら、次のフレームでプレビューを作り直して描く
-        // （入力が無いと次のフレームが来ず、古いプレビューのままになるため）
-        if self.texture_keys.as_ref() != Some(&self.edit.keys) {
-            ctx.request_repaint();
-        }
+        // 操作で透明化が変わったら、この場でテクスチャを作り直す（差し替えはこのフレームの描画に間に合う）
+        self.update_texture(ctx);
         if !active {
             return Outcome::Open;
         }
-        let (enter, esc) = ctx.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
+        let (enter, esc) = ctx.input(|i| (i.key_pressed(Key::Enter) && !typing, i.key_pressed(Key::Escape)));
         if cancel || esc {
             return Outcome::Closed;
         }
@@ -203,12 +215,7 @@ impl ImageEditor {
             return Outcome::Closed;
         }
         let board_cropped = match self.target {
-            Target::Board => {
-                let (w, h) = (self.src.w, self.src.h);
-                let cropped = self.edit.rect(w, h) != self.orig.rect(w, h);
-                prj.set_board_edit(self.edit.clone());
-                cropped
-            }
+            Target::Board => prj.set_board_edit(self.edit.clone()),
             Target::Sticker(i) => {
                 prj.set_sticker_edit(i, self.edit.clone());
                 false
@@ -219,6 +226,8 @@ impl ImageEditor {
 
     fn contents(&mut self, ui: &mut egui::Ui, area: egui::Vec2, ok: &mut bool, cancel: &mut bool) {
         ui.heading(self.title());
+        // スライダーは透明化の道具でだけ出す（下で毎フレーム調べ直す）
+        self.sliding = false;
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.radio_value(&mut self.tool, Tool::Crop, "切り抜き");
@@ -229,7 +238,7 @@ impl ImageEditor {
             Tool::Key => "消したい所をクリックすると透明になります（何か所でも可）。透明にした所をもう一度クリックすると元に戻ります。",
         });
         ui.add_space(4.0);
-        self.preview(ui, area);
+        self.image_view(ui, area);
         ui.add_space(6.0);
         let (w, h) = (self.src.w, self.src.h);
         // 道具を切り替えても窓の高さが変わらないよう、設定欄の高さをそろえる
@@ -273,7 +282,9 @@ impl ImageEditor {
                     });
                     ui.horizontal(|ui| {
                         ui.label("近い色まで消す範囲:");
-                        if ui.add(egui::Slider::new(&mut self.tolerance, 0..=TOLERANCE_MAX).suffix(" %")).changed() {
+                        let r = ui.add(egui::Slider::new(&mut self.tolerance, 0..=TOLERANCE_MAX).suffix(" %"));
+                        self.sliding = r.dragged();
+                        if r.changed() {
                             self.sync_key();
                         }
                     });
@@ -299,7 +310,7 @@ impl ImageEditor {
     }
 
     // 画像を表示し、ドラッグ（切り抜き）・クリック（色の指定）を受け付ける
-    fn preview(&mut self, ui: &mut egui::Ui, area: egui::Vec2) {
+    fn image_view(&mut self, ui: &mut egui::Ui, area: egui::Vec2) {
         let (w, h) = (self.src.w as f32, self.src.h as f32);
         let q = self.quarter;
         // 向きを変えた後の幅・高さ
@@ -329,31 +340,28 @@ impl ImageEditor {
             };
             flip(x, y)
         };
+        // 画面の位置 ⇔ 表示の px
+        let to_vpx = |p: Pos2| pos2((p.x - rect.min.x) / k, (p.y - rect.min.y) / k);
+        let to_screen = |r: Rect| Rect::from_min_max(rect.min + r.min.to_vec2() * k, rect.min + r.max.to_vec2() * k);
         checker(&painter, rect);
-        if let Some(t) = &self.texture {
+        if let Some(pv) = &self.preview {
             // 四隅に、向きに合わせた元画像の位置（UV）を当てて描く
-            let mut mesh = epaint::Mesh::with_texture(t.id());
+            let mut mesh = epaint::Mesh::with_texture(pv.texture.id());
             for c in [rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom()] {
-                let (x, y) = from_view((c.x - rect.min.x) / k, (c.y - rect.min.y) / k);
+                let v = to_vpx(c);
+                let (x, y) = from_view(v.x, v.y);
                 mesh.vertices.push(epaint::Vertex { pos: c, uv: pos2(x / w, y / h), color: Color32::WHITE });
             }
             mesh.add_triangle(0, 1, 2);
             mesh.add_triangle(0, 2, 3);
             painter.add(egui::Shape::mesh(mesh));
         }
-        // 画面の位置 ⇔ 表示の px
-        let to_vpx = |p: Pos2| pos2((p.x - rect.min.x) / k, (p.y - rect.min.y) / k);
-        let to_screen = |r: Rect| Rect::from_min_max(rect.min + r.min.to_vec2() * k, rect.min + r.max.to_vec2() * k);
         // 今の切り抜き範囲（表示の px。切り抜きなしは画像全体）
         let whole = Rect::from_min_max(Pos2::ZERO, pos2(vw, vh));
-        let frame = match self.edit.crop.and_then(|c| c.clamp(self.src.w, self.src.h)) {
-            Some(c) => {
-                let (u0, v0) = to_view(c.x as f32, c.y as f32);
-                let (u1, v1) = to_view((c.x + c.w) as f32, (c.y + c.h) as f32);
-                Rect::from_two_pos(pos2(u0, v0), pos2(u1, v1))
-            }
-            None => whole,
-        };
+        let c = self.edit.rect(self.src.w, self.src.h);
+        let (u0, v0) = to_view(c.x as f32, c.y as f32);
+        let (u1, v1) = to_view((c.x + c.w) as f32, (c.y + c.h) as f32);
+        let frame = Rect::from_two_pos(pos2(u0, v0), pos2(u1, v1));
         match self.tool {
             Tool::Crop => {
                 let hover = if self.drag.is_none() { resp.hover_pos().map(|p| self.crop_hit(frame, to_vpx(p), k)) } else { None };
@@ -364,7 +372,7 @@ impl ImageEditor {
                     let p = to_vpx(p);
                     self.drag = Some(match self.crop_hit(frame, p, k) {
                         Hit::Edges(side) => CropDrag::Edges { side, start: frame, from: p },
-                        Hit::Inside => CropDrag::Move { start: frame, from: p },
+                        Hit::Inside => CropDrag::Move { start: c, from: p },
                         Hit::Outside => CropDrag::New(whole.clamp(p)),
                     });
                 }
@@ -374,8 +382,12 @@ impl ImageEditor {
                     let p = to_vpx(p);
                     // 枠の最小の大きさ（表示の px）
                     let m = (MIN_FRAME / k).max(1.0);
-                    let r = match d {
-                        CropDrag::New(from) => Rect::from_two_pos(from, whole.clamp(p)),
+                    self.edit.crop = match d {
+                        CropDrag::New(from) => {
+                            let r = Rect::from_two_pos(from, whole.clamp(p));
+                            // 小さすぎる範囲（クリック程度）は切り抜きにしない
+                            if r.width() * k < 4.0 || r.height() * k < 4.0 { None } else { self.crop_of(r, &from_view) }
+                        }
                         CropDrag::Edges { side, start, from } => {
                             let d = p - from;
                             let mut r = start;
@@ -391,31 +403,23 @@ impl ImageEditor {
                             if side[3] {
                                 r.max.y = (start.max.y + d.y).max(start.min.y + m).min(vh);
                             }
-                            r
+                            self.crop_of(r, &from_view)
                         }
                         CropDrag::Move { start, from } => {
-                            // 画像からはみ出さない範囲で動かす
-                            let d = p - from;
-                            let dx = d.x.max(-start.min.x).min(vw - start.max.x);
-                            let dy = d.y.max(-start.min.y).min(vh - start.max.y);
-                            start.translate(vec2(dx, dy))
+                            // マウスのずれを元画像の px のずれにし、大きさは変えずに位置だけずらす（画像からはみ出さない）
+                            let (o, e) = (from_view(0.0, 0.0), from_view(p.x - from.x, p.y - from.y));
+                            let shift = |v: u32, d: f32, room: u32| (v as f32 + d).round().clamp(0.0, room as f32) as u32;
+                            let x = shift(start.x, e.0 - o.0, self.src.w - start.w);
+                            let y = shift(start.y, e.1 - o.1, self.src.h - start.h);
+                            Some(Crop { x, y, ..start })
                         }
                     };
-                    // 新しく囲むときの小さすぎる範囲（クリック程度）は切り抜きにしない
-                    let tiny = matches!(d, CropDrag::New(_)) && (r.width() * k < 4.0 || r.height() * k < 4.0);
-                    self.edit.crop = if tiny { None } else { self.crop_of(r, &from_view) };
                 }
                 if resp.drag_stopped() {
                     self.drag = None;
                 }
                 // カーソルの形で、どこをつかむと何が動くかを示す
-                let shape = match self.drag {
-                    Some(CropDrag::Edges { side, .. }) => Some(Hit::Edges(side)),
-                    Some(CropDrag::Move { .. }) => Some(Hit::Inside),
-                    Some(CropDrag::New(_)) => Some(Hit::Outside),
-                    None => hover,
-                };
-                if let Some(s) = shape {
+                if let Some(s) = self.drag.map(CropDrag::hit).or(hover) {
                     ui.ctx().set_cursor_icon(s.cursor(self.drag.is_some()));
                 }
             }
@@ -427,7 +431,8 @@ impl ImageEditor {
                     && let Some(p) = resp.interact_pointer_pos()
                     && rect.contains(p)
                 {
-                    let (x, y) = from_view((p.x - rect.min.x) / k, (p.y - rect.min.y) / k);
+                    let v = to_vpx(p);
+                    let (x, y) = from_view(v.x, v.y);
                     self.toggle_key(x.clamp(0.0, w - 1.0) as u32, y.clamp(0.0, h - 1.0) as u32);
                 }
             }
@@ -522,15 +527,16 @@ impl Hit {
     }
 }
 
-/// 透明部分が分かるよう、市松模様を敷く
+/// 透明部分が分かるよう、市松模様を敷く（マスごとに図形を作ると数千個になるので、1つのメッシュにまとめる）
 fn checker(painter: &egui::Painter, rect: Rect) {
-    painter.rect_filled(rect, 0.0, Color32::from_gray(255));
+    let mut mesh = epaint::Mesh::default();
+    mesh.add_colored_rect(rect, Color32::from_gray(255));
     let (nx, ny) = ((rect.width() / CHECKER).ceil() as i32, (rect.height() / CHECKER).ceil() as i32);
     for y in 0..ny {
         for x in (y % 2..nx).step_by(2) {
             let min = pos2(rect.min.x + x as f32 * CHECKER, rect.min.y + y as f32 * CHECKER);
-            let r = Rect::from_min_size(min, vec2(CHECKER, CHECKER)).intersect(rect);
-            painter.rect_filled(r, 0.0, Color32::from_gray(204));
+            mesh.add_colored_rect(Rect::from_min_size(min, vec2(CHECKER, CHECKER)).intersect(rect), Color32::from_gray(204));
         }
     }
+    painter.add(egui::Shape::mesh(mesh));
 }

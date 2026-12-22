@@ -51,7 +51,7 @@ impl std::fmt::Debug for Img {
 }
 
 // 2×2 画素の平均で半分の大きさにする（端の奇数列・行は同じ画素を繰り返す）
-fn half(src: &Level) -> Level {
+pub fn half(src: &Level) -> Level {
     let (w, h) = (src.w.div_ceil(2), src.h.div_ceil(2));
     let mut px = vec![0u32; w * h];
     px.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
@@ -294,20 +294,20 @@ pub fn premultiply_rgba(rgba: &[u8]) -> Vec<u32> {
         .collect()
 }
 
+/// 乗算済み BGRA の1画素 → 乗算前の (R, G, B, A)。透明な画素は (0, 0, 0, 0)
+pub fn unpremultiply_px(p: u32) -> [u8; 4] {
+    let a = p >> 24;
+    if a == 0 {
+        return [0; 4];
+    }
+    let un = |c: u32| ((c * 255 + a / 2) / a).min(255) as u8;
+    [un((p >> 16) & 0xFF), un((p >> 8) & 0xFF), un(p & 0xFF), a as u8]
+}
+
 /// 乗算済み BGRA → RGBA（乗算なし）。PNG 書き出し用
 pub fn unpremultiply_to_rgba(px: &[u32]) -> Vec<u8> {
     let mut out = vec![0u8; px.len() * 4];
-    out.par_chunks_exact_mut(4).zip(px.par_iter()).for_each(|(o, &p)| {
-        let a = p >> 24;
-        if a == 0 {
-            return;
-        }
-        let un = |c: u32| ((c * 255 + a / 2) / a).min(255) as u8;
-        o[0] = un((p >> 16) & 0xFF);
-        o[1] = un((p >> 8) & 0xFF);
-        o[2] = un(p & 0xFF);
-        o[3] = a as u8;
-    });
+    out.par_chunks_exact_mut(4).zip(px.par_iter()).for_each(|(o, &p)| o.copy_from_slice(&unpremultiply_px(p)));
     out
 }
 

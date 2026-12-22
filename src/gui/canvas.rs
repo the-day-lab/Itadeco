@@ -9,7 +9,6 @@ use itadeco::core::layer::Project;
 use itadeco::core::render::Renderer;
 use itadeco::core::settings::Settings;
 use itadeco::core::view::View;
-use rayon::prelude::*;
 use std::time::{Duration, Instant};
 
 /// メニュー／ショートカットでの1段階の倍率
@@ -474,7 +473,8 @@ impl Canvas {
             self.fit(prj);
         }
 
-        let to_px = |p: Pos2| ((p.x - rect.min.x) * self.ppp, (p.y - rect.min.y) * self.ppp);
+        let ppp = self.ppp;
+        let to_px = move |p: Pos2| ((p.x - rect.min.x) * ppp, (p.y - rect.min.y) * ppp);
         let (pointer, mods, space, r_key) =
             ctx.input(|i| (i.pointer.latest_pos(), i.modifiers, keys && i.key_down(Key::Space), keys && i.key_down(Key::R) && !i.modifiers.ctrl));
         let hovered = resp.hovered() || (self.drag != Drag::None);
@@ -507,13 +507,8 @@ impl Canvas {
                     match b {
                         egui::PointerButton::Primary => self.on_left_down(prj, x, y, space, r_key),
                         egui::PointerButton::Middle => self.start_pan(prj, x, y, b),
-                        // 右ボタン：押した所のステッカーを選び（右クリックのメニューの対象）、
-                        // そのままドラッグすれば全体の表示を回転（FR-45、Shift で刻み）
-                        _ if prj.board.is_some() => {
-                            let (bx, by) = self.view.screen_to_board(prj, x, y);
-                            prj.select(prj.hit_test(bx, by));
-                            self.start_view_rotate(x, y, b);
-                        }
+                        // 右ボタン：ドラッグすれば全体の表示を回転（FR-45、Shift で刻み）
+                        _ if prj.board.is_some() => self.start_view_rotate(x, y, b),
                         _ => {}
                     }
                     if self.drag != Drag::None {
@@ -576,9 +571,17 @@ impl Canvas {
                 self.nudging = false;
             }
         }
-        // 右クリック（ドラッグしなかった）なら、押してから離すまでのわずかな表示回転を取り消す
-        if resp.secondary_clicked() && prj.board.is_some() && self.view.view_angle != self.drag_angle {
-            self.view.set_view_angle(self.drag_angle);
+        // 右クリック（ドラッグしなかった）なら、押してから離すまでのわずかな表示回転を取り消し、
+        // 押した所のステッカーを選ぶ（右クリックのメニューの対象。表示の回転だけなら選択は変えない）
+        if resp.secondary_clicked() && prj.board.is_some() {
+            if self.view.view_angle != self.drag_angle {
+                self.view.set_view_angle(self.drag_angle);
+            }
+            if let Some(p) = ctx.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos()) {
+                let (x, y) = to_px(p);
+                let (bx, by) = self.view.screen_to_board(prj, x, y);
+                prj.select(prj.hit_test(bx, by));
+            }
         }
         if resp.hovered() || self.drag != Drag::None {
             ctx.set_cursor_icon(self.cursor_for(prj, space, r_key));
@@ -604,15 +607,8 @@ impl Canvas {
         let unchanged = self.drawn.as_ref().is_some_and(|(p, v, pv)| *pv == preview && *v == self.view && p.same_content(prj));
         if !unchanged {
             let px = self.renderer.render(prj, &self.view, preview);
-            // 乗算済み BGRA（0xAARRGGBB）→ egui の Color32（乗算済み RGBA）
-            // 画面全体の変換なので全コアで分担する（NFR-01）
-            let pixels = px.par_iter().map(|&c| Color32::from_rgba_premultiplied((c >> 16) as u8, (c >> 8) as u8, c as u8, (c >> 24) as u8)).collect();
             let size = [self.view.w as usize, self.view.h as usize];
-            let image = egui::ColorImage::new(size, pixels);
-            match &mut self.texture {
-                Some(t) => t.set(image, TextureOptions::NEAREST),
-                None => self.texture = Some(ui.ctx().load_texture("canvas", image, TextureOptions::NEAREST)),
-            }
+            super::upload_bgra(ui.ctx(), &mut self.texture, "canvas", px, size, TextureOptions::NEAREST);
             self.drawn = Some((prj.clone(), self.view.clone(), preview));
         }
         if let Some(t) = &self.texture {

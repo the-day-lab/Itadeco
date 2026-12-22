@@ -3,7 +3,7 @@
 //! ステッカーの並び（Vec の添字 i）がそのままレイヤー番号 i+1 になるので、
 //! 連番・重複なし（FR-35）は構造上崩れない。
 
-use super::edit::{self, ImageEdit};
+use super::edit::{self, Crop, ImageEdit};
 use super::image;
 use super::raster::Img;
 use std::path::{Path, PathBuf};
@@ -127,25 +127,25 @@ impl LayerItem {
         self.edit = e;
     }
 
-    /// 加工を変え、残る範囲の左上が元画像の中でどれだけ動いたか（新 − 旧、元画像の px）を返す。
+    /// 加工を変え、残る範囲の (変える前, 変えた後)（元画像の px）を返す。
     /// 中心座標は変えない（呼び出し側で見た目の位置を合わせる）
-    fn replace_edit(&mut self, e: ImageEdit) -> Option<(f32, f32, f32, f32)> {
+    fn replace_edit(&mut self, e: ImageEdit) -> Option<(Crop, Crop)> {
         if self.missing || e == self.edit {
             return None;
         }
         let (sw, sh) = (self.source.w, self.source.h);
-        let (old, new) = (self.edit.rect(sw, sh), e.rect(sw, sh));
+        let rects = (self.edit.rect(sw, sh), e.rect(sw, sh));
         self.image = edit::apply(&self.source, &e);
         self.edit = e;
-        // (左上のずれ x, y, 中心のずれ x, y)
-        let dx = new.x as f32 - old.x as f32;
-        let dy = new.y as f32 - old.y as f32;
-        Some((dx, dy, dx + (new.w as f32 - old.w as f32) / 2.0, dy + (new.h as f32 - old.h as f32) / 2.0))
+        Some(rects)
     }
 
     /// 加工を変える。板の上で見た目の位置が動かないよう、中心座標を合わせる（ステッカー用）
     fn set_edit_keep_place(&mut self, e: ImageEdit) {
-        let Some((_, _, mut dx, mut dy)) = self.replace_edit(e) else { return };
+        let Some((old, new)) = self.replace_edit(e) else { return };
+        // 残る範囲の中心のずれ（元画像の px）
+        let center = |c: Crop| (c.x as f32 + c.w as f32 / 2.0, c.y as f32 + c.h as f32 / 2.0);
+        let (mut dx, mut dy) = (center(new).0 - center(old).0, center(new).1 - center(old).1);
         // 画像のローカル座標のずれ → 反転・拡縮・回転して板座標のずれへ
         if self.flip_h {
             dx = -dx;
@@ -363,15 +363,18 @@ impl Project {
 
     /// 板の切り抜き・透明化を変える。ステッカーは板の絵柄に対して同じ位置に残す
     /// （板座標は板画像の左上が原点なので、切り抜きで左上が動いた分だけステッカーをずらす）
-    pub fn set_board_edit(&mut self, e: ImageEdit) {
-        let Some(b) = &mut self.board else { return };
-        let Some((dx, dy, _, _)) = b.replace_edit(e) else { return };
+    /// 切り抜く範囲が変わった（板の大きさ・原点が変わった）ら true
+    pub fn set_board_edit(&mut self, e: ImageEdit) -> bool {
+        let Some(b) = &mut self.board else { return false };
+        let Some((old, new)) = b.replace_edit(e) else { return false };
         Self::place_as_board(b);
+        let (dx, dy) = (new.x as f32 - old.x as f32, new.y as f32 - old.y as f32);
         for it in &mut self.stickers {
             it.cx -= dx;
             it.cy -= dy;
         }
         self.modified = true;
+        old != new
     }
 
     pub fn set_locked(&mut self, idx: usize, locked: bool) {
