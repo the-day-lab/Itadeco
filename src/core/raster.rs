@@ -339,7 +339,7 @@ mod tests {
     #[test]
     fn identity_draw_copies_pixels() {
         // 原寸・回転なし・画素中心に置くと元の画素がそのまま出る
-        let px: Vec<u32> = (0..16).map(|i| 0xFF00_0000 | i * 0x10).collect();
+        let px: Vec<u32> = (0..16).map(|i| 0xFF00_0000 | (i * 0x10)).collect();
         let img = Img::new(4, 4, px.clone());
         let mut buf = vec![0u32; 16];
         let mut t = Target { px: &mut buf, w: 4, h: 4, ox: 0, oy: 0 };

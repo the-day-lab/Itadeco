@@ -144,9 +144,7 @@ impl Panel {
 
     // ---- 一覧 ----
     fn list(&mut self, ui: &mut egui::Ui, prj: &mut Project) -> Option<egui::Response> {
-        if prj.board.is_none() {
-            return None;
-        }
+        prj.board.as_ref()?;
         let rows = prj.stickers.len() + 1;
         let width = ui.available_width();
         // 行どうしの間隔を 0 にする（間隔があると、押した位置 ÷ 行の高さ で求める行がずれる）
