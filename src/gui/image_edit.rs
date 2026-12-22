@@ -15,6 +15,24 @@ use std::sync::Arc;
 const PREVIEW_MAX: usize = 1024;
 /// 市松模様（透明部分の目印）の1マス
 const CHECKER: f32 = 6.0;
+/// 切り抜き枠のつまみの大きさ・辺をつかめる距離（画面 px）
+const HANDLE: f32 = 8.0;
+const GRAB: f32 = 7.0;
+/// 切り抜き枠の最小の大きさ（画面 px）
+const MIN_FRAME: f32 = 12.0;
+/// プレビューの周りの余白（画像の端にある枠のつまみもつかめるように）
+const MARGIN: f32 = HANDLE;
+
+/// 切り抜き枠のドラッグ（座標は向きを変えた表示の px）
+#[derive(Clone, Copy)]
+enum CropDrag {
+    /// 枠の外から新しく囲む（始点）
+    New(Pos2),
+    /// 辺・角を動かす（左・上・右・下のどれを動かすか、始めた時の枠と位置）
+    Edges { side: [bool; 4], start: Rect, from: Pos2 },
+    /// 枠ごと動かす
+    Move { start: Rect, from: Pos2 },
+}
 
 /// 編集する画像
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -54,8 +72,8 @@ pub struct ImageEditor {
     texture: Option<egui::TextureHandle>,
     /// テクスチャを作った時の透明化の設定（変わったら作り直す）
     texture_keys: Option<Vec<ColorKey>>,
-    /// 切り抜きのドラッグを始めた位置（元画像の px）
-    drag_from: Option<(u32, u32)>,
+    /// 切り抜き枠のドラッグ中の操作
+    drag: Option<CropDrag>,
     /// 表示の向き（時計回りに 90°×quarter）。キャンバスでの見た目に近い向きで出す
     quarter: u8,
     /// 表示の左右・上下反転（ステッカーの反転。元画像の向きで反転してから回す）
@@ -96,7 +114,7 @@ impl ImageEditor {
             level,
             texture: None,
             texture_keys: None,
-            drag_from: None,
+            drag: None,
             quarter: quarter_of(angle),
             flip: match target {
                 Target::Board => (false, false),
@@ -207,7 +225,7 @@ impl ImageEditor {
             ui.radio_value(&mut self.tool, Tool::Key, "色を透明にする");
         });
         ui.label(match self.tool {
-            Tool::Crop => "残したい範囲をドラッグで囲んでください。",
+            Tool::Crop => "残したい範囲をドラッグで囲んでください。枠の角・辺をドラッグすると大きさ、枠の中をドラッグすると位置を直せます。",
             Tool::Key => "消したい所をクリックすると透明になります（何か所でも可）。透明にした所をもう一度クリックすると元に戻ります。",
         });
         ui.add_space(4.0);
@@ -286,9 +304,10 @@ impl ImageEditor {
         let q = self.quarter;
         // 向きを変えた後の幅・高さ
         let (vw, vh) = if q % 2 == 1 { (h, w) } else { (w, h) };
-        let k = (area.x / vw).min(area.y / vh);
-        let (resp, painter) = ui.allocate_painter(vec2(vw * k, vh * k), Sense::click_and_drag());
-        let rect = resp.rect;
+        let k = ((area.x - 2.0 * MARGIN) / vw).min((area.y - 2.0 * MARGIN) / vh);
+        let (resp, painter) = ui.allocate_painter(vec2(vw * k, vh * k) + vec2(MARGIN, MARGIN) * 2.0, Sense::click_and_drag());
+        // 画像を描く所（周りの余白は枠のつまみ用）
+        let rect = resp.rect.shrink(MARGIN);
         // 元画像の座標 ⇔ 向きを変えた表示の座標（どちらも px。反転してから時計回りに 90°×q）
         let (fh, fv) = self.flip;
         let flip = move |x: f32, y: f32| (if fh { w - x } else { x }, if fv { h - y } else { y });
@@ -322,50 +341,100 @@ impl ImageEditor {
             mesh.add_triangle(0, 2, 3);
             painter.add(egui::Shape::mesh(mesh));
         }
-        // 画面の位置 → 元画像の px（画像の外は端に寄せる）
-        let to_px = |p: Pos2| -> (u32, u32) {
-            let (x, y) = from_view((p.x - rect.min.x) / k, (p.y - rect.min.y) / k);
-            (x.clamp(0.0, w - 1.0) as u32, y.clamp(0.0, h - 1.0) as u32)
+        // 画面の位置 ⇔ 表示の px
+        let to_vpx = |p: Pos2| pos2((p.x - rect.min.x) / k, (p.y - rect.min.y) / k);
+        let to_screen = |r: Rect| Rect::from_min_max(rect.min + r.min.to_vec2() * k, rect.min + r.max.to_vec2() * k);
+        // 今の切り抜き範囲（表示の px。切り抜きなしは画像全体）
+        let whole = Rect::from_min_max(Pos2::ZERO, pos2(vw, vh));
+        let frame = match self.edit.crop.and_then(|c| c.clamp(self.src.w, self.src.h)) {
+            Some(c) => {
+                let (u0, v0) = to_view(c.x as f32, c.y as f32);
+                let (u1, v1) = to_view((c.x + c.w) as f32, (c.y + c.h) as f32);
+                Rect::from_two_pos(pos2(u0, v0), pos2(u1, v1))
+            }
+            None => whole,
         };
-        let to_screen = |x: u32, y: u32| {
-            let (u, v) = to_view(x as f32, y as f32);
-            pos2(rect.min.x + u * k, rect.min.y + v * k)
-        };
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
-        }
         match self.tool {
             Tool::Crop => {
+                let hover = if self.drag.is_none() { resp.hover_pos().map(|p| self.crop_hit(frame, to_vpx(p), k)) } else { None };
+                // ドラッグの判定は少し動いてから始まるので、つかんだ所はボタンを押した位置で調べる
                 if resp.drag_started()
-                    && let Some(p) = resp.interact_pointer_pos()
+                    && let Some(p) = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos())
                 {
-                    self.drag_from = Some(to_px(p));
+                    let p = to_vpx(p);
+                    self.drag = Some(match self.crop_hit(frame, p, k) {
+                        Hit::Edges(side) => CropDrag::Edges { side, start: frame, from: p },
+                        Hit::Inside => CropDrag::Move { start: frame, from: p },
+                        Hit::Outside => CropDrag::New(whole.clamp(p)),
+                    });
                 }
-                if let (Some((x0, y0)), Some(p)) = (self.drag_from, resp.interact_pointer_pos())
+                if let (Some(d), Some(p)) = (self.drag, resp.interact_pointer_pos())
                     && resp.dragged()
                 {
-                    let (x1, y1) = to_px(p);
-                    let c = Crop { x: x0.min(x1), y: y0.min(y1), w: x0.abs_diff(x1) + 1, h: y0.abs_diff(y1) + 1 };
-                    // 小さすぎる範囲（クリック程度）は切り抜きにしない
-                    let tiny = (c.w as f32 * k) < 4.0 || (c.h as f32 * k) < 4.0;
-                    self.edit.crop = (!tiny && !c.is_whole(self.src.w, self.src.h)).then_some(c);
+                    let p = to_vpx(p);
+                    // 枠の最小の大きさ（表示の px）
+                    let m = (MIN_FRAME / k).max(1.0);
+                    let r = match d {
+                        CropDrag::New(from) => Rect::from_two_pos(from, whole.clamp(p)),
+                        CropDrag::Edges { side, start, from } => {
+                            let d = p - from;
+                            let mut r = start;
+                            if side[0] {
+                                r.min.x = (start.min.x + d.x).min(start.max.x - m).max(0.0);
+                            }
+                            if side[1] {
+                                r.min.y = (start.min.y + d.y).min(start.max.y - m).max(0.0);
+                            }
+                            if side[2] {
+                                r.max.x = (start.max.x + d.x).max(start.min.x + m).min(vw);
+                            }
+                            if side[3] {
+                                r.max.y = (start.max.y + d.y).max(start.min.y + m).min(vh);
+                            }
+                            r
+                        }
+                        CropDrag::Move { start, from } => {
+                            // 画像からはみ出さない範囲で動かす
+                            let d = p - from;
+                            let dx = d.x.max(-start.min.x).min(vw - start.max.x);
+                            let dy = d.y.max(-start.min.y).min(vh - start.max.y);
+                            start.translate(vec2(dx, dy))
+                        }
+                    };
+                    // 新しく囲むときの小さすぎる範囲（クリック程度）は切り抜きにしない
+                    let tiny = matches!(d, CropDrag::New(_)) && (r.width() * k < 4.0 || r.height() * k < 4.0);
+                    self.edit.crop = if tiny { None } else { self.crop_of(r, &from_view) };
                 }
                 if resp.drag_stopped() {
-                    self.drag_from = None;
+                    self.drag = None;
+                }
+                // カーソルの形で、どこをつかむと何が動くかを示す
+                let shape = match self.drag {
+                    Some(CropDrag::Edges { side, .. }) => Some(Hit::Edges(side)),
+                    Some(CropDrag::Move { .. }) => Some(Hit::Inside),
+                    Some(CropDrag::New(_)) => Some(Hit::Outside),
+                    None => hover,
+                };
+                if let Some(s) = shape {
+                    ui.ctx().set_cursor_icon(s.cursor(self.drag.is_some()));
                 }
             }
             Tool::Key => {
+                if resp.hover_pos().is_some_and(|p| rect.contains(p)) {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+                }
                 if resp.clicked()
                     && let Some(p) = resp.interact_pointer_pos()
+                    && rect.contains(p)
                 {
-                    let (x, y) = to_px(p);
-                    self.toggle_key(x, y);
+                    let (x, y) = from_view((p.x - rect.min.x) / k, (p.y - rect.min.y) / k);
+                    self.toggle_key(x.clamp(0.0, w - 1.0) as u32, y.clamp(0.0, h - 1.0) as u32);
                 }
             }
         }
         // 切り抜く範囲の外側を暗くし、範囲を枠で示す
-        if let Some(c) = self.edit.crop.and_then(|c| c.clamp(self.src.w, self.src.h)) {
-            let inner = Rect::from_two_pos(to_screen(c.x, c.y), to_screen(c.x + c.w, c.y + c.h));
+        let inner = to_screen(frame);
+        if self.edit.crop.is_some() {
             let dim = Color32::from_black_alpha(150);
             for r in [
                 Rect::from_min_max(rect.min, pos2(rect.max.x, inner.min.y)),
@@ -375,9 +444,81 @@ impl ImageEditor {
             ] {
                 painter.rect_filled(r, 0.0, dim);
             }
-            painter.rect_stroke(inner, 0.0, Stroke::new(1.5, Color32::from_rgb(255, 200, 0)), StrokeKind::Outside);
         }
         painter.rect_stroke(rect, 0.0, Stroke::new(1.0, Color32::GRAY), StrokeKind::Outside);
+        let gold = Color32::from_rgb(255, 200, 0);
+        if self.tool == Tool::Crop {
+            // 切り抜きの道具では、切り抜きなしでも画像全体の枠とつまみを出す（端をつまんで縮められる）
+            painter.rect_stroke(inner, 0.0, Stroke::new(1.5, gold), StrokeKind::Middle);
+            let (x0, x1, y0, y1, cx, cy) = (inner.min.x, inner.max.x, inner.min.y, inner.max.y, inner.center().x, inner.center().y);
+            for c in [(x0, y0), (cx, y0), (x1, y0), (x1, cy), (x1, y1), (cx, y1), (x0, y1), (x0, cy)] {
+                let r = Rect::from_center_size(pos2(c.0, c.1), vec2(HANDLE, HANDLE));
+                painter.rect_filled(r, 1.0, Color32::WHITE);
+                painter.rect_stroke(r, 1.0, Stroke::new(1.0, Color32::from_gray(60)), StrokeKind::Inside);
+            }
+        } else if self.edit.crop.is_some() {
+            painter.rect_stroke(inner, 0.0, Stroke::new(1.5, gold), StrokeKind::Outside);
+        }
+    }
+
+    /// 表示の位置 p（表示の px）が切り抜き枠 r のどこに当たるか
+    fn crop_hit(&self, r: Rect, p: Pos2, k: f32) -> Hit {
+        let tol = GRAB / k;
+        let near_y = p.y > r.min.y - tol && p.y < r.max.y + tol;
+        let near_x = p.x > r.min.x - tol && p.x < r.max.x + tol;
+        let (dl, dr, dt, db) = ((p.x - r.min.x).abs(), (p.x - r.max.x).abs(), (p.y - r.min.y).abs(), (p.y - r.max.y).abs());
+        // 枠が小さくて両方の辺に近いときは、近い方の辺だけ動かす
+        let l = near_y && dl <= tol && dl <= dr;
+        let rt = near_y && dr <= tol && !l;
+        let t = near_x && dt <= tol && dt <= db;
+        let b = near_x && db <= tol && !t;
+        if l || t || rt || b {
+            Hit::Edges([l, t, rt, b])
+        } else if r.contains(p) && self.edit.crop.is_some() {
+            Hit::Inside
+        } else {
+            Hit::Outside
+        }
+    }
+
+    /// 表示の px の枠 → 元画像の切り抜き範囲（画像全体なら切り抜きなし）
+    fn crop_of(&self, r: Rect, from_view: &impl Fn(f32, f32) -> (f32, f32)) -> Option<Crop> {
+        let (sw, sh) = (self.src.w as f32, self.src.h as f32);
+        let (x0, y0) = from_view(r.min.x, r.min.y);
+        let (x1, y1) = from_view(r.max.x, r.max.y);
+        let (xa, xb) = (x0.min(x1).round().max(0.0), x0.max(x1).round().min(sw));
+        let (ya, yb) = (y0.min(y1).round().max(0.0), y0.max(y1).round().min(sh));
+        if xb - xa < 1.0 || yb - ya < 1.0 {
+            return None;
+        }
+        let c = Crop { x: xa as u32, y: ya as u32, w: (xb - xa) as u32, h: (yb - ya) as u32 };
+        (!c.is_whole(self.src.w, self.src.h)).then_some(c)
+    }
+}
+
+/// 切り抜き枠に対するマウスの位置
+#[derive(Clone, Copy)]
+enum Hit {
+    /// 辺・角の上（左・上・右・下のどれに当たるか）
+    Edges([bool; 4]),
+    /// 枠の中（枠ごと動かす）
+    Inside,
+    /// 枠の外（新しく囲む）
+    Outside,
+}
+
+impl Hit {
+    fn cursor(self, dragging: bool) -> egui::CursorIcon {
+        use egui::CursorIcon as C;
+        match self {
+            Hit::Edges([true, true, _, _] | [_, _, true, true]) => C::ResizeNwSe,
+            Hit::Edges([true, _, _, true] | [_, true, true, _]) => C::ResizeNeSw,
+            Hit::Edges([true, _, _, _] | [_, _, true, _]) => C::ResizeHorizontal,
+            Hit::Edges(_) => C::ResizeVertical,
+            Hit::Inside if dragging => C::Grabbing,
+            Hit::Inside => C::Grab,
+            Hit::Outside => C::Crosshair,
+        }
     }
 }
 
